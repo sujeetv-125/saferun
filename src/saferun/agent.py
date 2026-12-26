@@ -1,8 +1,15 @@
-"""LangGraph planning agent: load_ticket -> propose -> save_plan.
+"""LangGraph planning agent: load_ticket -> propose -> save_plan (-> approval).
 
 Runs under the worker's existing Lease with durability='sync' and
 FencedPostgresSaver. Contains no Lease, Connection, Engine, or LLM objects
 in graph state.
+
+When save_plan saves a money action requiring approval, the graph pauses in the
+``approval`` node using LangGraph ``interrupt()``. ``interrupt()`` is the first
+statement with any effect in that node, and after resume the decision is always
+read from PostgreSQL's ``approvals`` table, never from the resume value.
+PostgreSQL is the source of truth: a missing or already-finished checkpoint
+never stops or duplicates execution, and resume never calls the LLM.
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ from typing import Any
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from sqlalchemy import Engine, text
 from typing_extensions import TypedDict
 
@@ -37,6 +45,13 @@ class AgentState(TypedDict, total=False):
     ticket: dict[str, Any]
     customer_orders: list[dict[str, Any]]
     proposal: dict[str, Any] | None
+    needs_approval: bool
+    approval_action_id: str | None
+    approval_args_hash: str | None
+    approval_action_type: str | None
+    approval_amount_cents: int | None
+    approval_order_id: str | None
+    approval_decision: str | None
     plan_outcome: str | None
     plan_reason: str | None
 
@@ -87,21 +102,56 @@ def _has_existing_plan(engine: Engine, run_id: UUID) -> str | None:
     return None
 
 
+def _read_approval_decision(engine: Engine, run_id: UUID) -> str | None:
+    """Return the committed approval decision ('approved'/'rejected') for run_id, or None."""
+    with engine.connect() as conn:
+        decision = conn.execute(
+            text(
+                """
+                SELECT ap.decision
+                FROM approvals ap
+                JOIN actions a
+                  ON a.id = ap.action_id
+                 AND a.args_hash = ap.args_hash
+                WHERE a.run_id = :run_id
+                  AND a.type IN ('refund', 'replacement')
+                ORDER BY ap.decided_at DESC, ap.id DESC
+                LIMIT 1
+                """
+            ),
+            {"run_id": run_id},
+        ).scalar_one_or_none()
+    return str(decision) if decision is not None else None
+
+
+def _route_after_save_plan(state: AgentState) -> str:
+    if state.get("needs_approval"):
+        return "approval"
+    return END
+
+
 def _build_graph(
     *,
     load_ticket_node: Callable[[AgentState], dict[str, Any]],
     propose_node: Callable[[AgentState], dict[str, Any]],
     save_plan_node: Callable[[AgentState], dict[str, Any]],
+    approval_node: Callable[[AgentState], dict[str, Any]],
     checkpointer: FencedPostgresSaver,
 ) -> Any:
     builder = StateGraph(AgentState)
     builder.add_node("load_ticket", load_ticket_node)
     builder.add_node("propose", propose_node)
     builder.add_node("save_plan", save_plan_node)
+    builder.add_node("approval", approval_node)
     builder.add_edge(START, "load_ticket")
     builder.add_edge("load_ticket", "propose")
     builder.add_edge("propose", "save_plan")
-    builder.add_edge("save_plan", END)
+    builder.add_conditional_edges(
+        "save_plan",
+        _route_after_save_plan,
+        {"approval": "approval", END: END},
+    )
+    builder.add_edge("approval", END)
     return builder.compile(checkpointer=checkpointer)
 
 
@@ -111,22 +161,83 @@ def plan_run(
     *,
     llm: LLMClient | None = None,
     database_url: str | None = None,
+    resume_value: Any = None,
 ) -> PlannerResult:
-    """Plan a run via LangGraph using the given Lease and FencedPostgresSaver.
+    """Plan or resume a run via LangGraph using Lease and FencedPostgresSaver.
 
-    If the run already has actions or a plan event, returns immediately without
-    calling the LLM or touching the checkpoint tables.
+    PostgreSQL is the source of truth:
+    - If a plan already exists and no approval decision exists yet, returns
+      immediately without calling the LLM (unless an explicit ``resume_value``
+      is supplied while the graph is paused in ``approval``, in which case the
+      ``approval`` node reruns, ignores the resume value, and reads PostgreSQL).
+    - If a plan and an approval decision both exist in PostgreSQL, resumes the
+      ``approval`` node only when its interrupt checkpoint is still pending; a
+      missing or already-finished checkpoint proceeds directly to execution
+      without duplicating work or calling the LLM.
     """
     existing = _has_existing_plan(engine, lease.run_id)
-    if existing is not None:
-        return PlannerResult(status=existing)
-
-    llm_client = llm if llm is not None else get_llm_provider()
     dsn = (
         database_url
         if database_url is not None
         else engine.url.render_as_string(hide_password=False)
     )
+    config = {"configurable": {"thread_id": str(lease.run_id)}}
+
+    def _make_approval_node() -> Callable[[AgentState], dict[str, Any]]:
+        def approval_node(state: AgentState) -> dict[str, Any]:
+            # S9: interrupt() must be the first statement with any effect in this node.
+            interrupt(
+                {
+                    "run_id": state["run_id"],
+                    "action_id": state.get("approval_action_id"),
+                    "args_hash": state.get("approval_args_hash"),
+                    "action_type": state.get("approval_action_type"),
+                    "amount_cents": state.get("approval_amount_cents"),
+                    "order_id": state.get("approval_order_id"),
+                }
+            )
+            decision = _read_approval_decision(engine, lease.run_id)
+            if decision is None:
+                return {
+                    "approval_decision": None,
+                    "plan_outcome": "waiting_approval",
+                }
+            crashpoints.hit("after_resume")
+            return {
+                "approval_decision": decision,
+                "plan_outcome": "ready",
+            }
+
+        return approval_node
+
+    if existing is not None:
+        if existing != "ready":
+            return PlannerResult(status=existing)
+        approval_decision = _read_approval_decision(engine, lease.run_id)
+        if approval_decision is None and resume_value is None:
+            return PlannerResult(status="ready")
+
+        def _unexpected_node(state: AgentState) -> dict[str, Any]:
+            del state
+            raise RuntimeError("Unexpected graph re-execution during approval resume")
+
+        with FencedPostgresSaver.from_conn_string(dsn, lease=lease) as saver:
+            graph = _build_graph(
+                load_ticket_node=_unexpected_node,
+                propose_node=_unexpected_node,
+                save_plan_node=_unexpected_node,
+                approval_node=_make_approval_node(),
+                checkpointer=saver,
+            )
+            snapshot = graph.get_state(config)
+            if snapshot.values and "approval" in snapshot.next and snapshot.interrupts:
+                # Never pass the real decision as the only source of truth; the node
+                # ignores the resume value and always queries PostgreSQL's approvals table.
+                payload = resume_value if resume_value is not None else "resume"
+                graph.invoke(Command(resume=payload), config=config, durability="sync")
+        return PlannerResult(status="ready")
+
+    llm_client = llm if llm is not None else get_llm_provider()
 
     def load_ticket_node(state: AgentState) -> dict[str, Any]:
         del state
@@ -258,18 +369,35 @@ def plan_run(
 
         plan_result = save_plan(engine, lease, proposals)
         crashpoints.hit("after_plan_saved")
+        awaiting = next(
+            (a for a in plan_result.actions if a.status == "awaiting_approval"),
+            None,
+        )
+        if awaiting is not None:
+            return {
+                "needs_approval": True,
+                "approval_action_id": str(awaiting.id),
+                "approval_args_hash": awaiting.args_hash,
+                "approval_action_type": awaiting.type,
+                "approval_amount_cents": awaiting.amount_cents,
+                "approval_order_id": str(awaiting.order_id) if awaiting.order_id else None,
+                "plan_outcome": "waiting_approval",
+                "plan_reason": None,
+            }
         return {
+            "needs_approval": False,
             "plan_outcome": "ready",
             "plan_reason": plan_result.rejected_reason,
         }
 
-    config = {"configurable": {"thread_id": str(lease.run_id)}}
+    interrupted = False
     try:
         with FencedPostgresSaver.from_conn_string(dsn, lease=lease) as saver:
             graph = _build_graph(
                 load_ticket_node=load_ticket_node,
                 propose_node=propose_node,
                 save_plan_node=save_plan_node,
+                approval_node=_make_approval_node(),
                 checkpointer=saver,
             )
             snapshot = graph.get_state(config)
@@ -281,6 +409,7 @@ def plan_run(
                     config=config,
                     durability="sync",
                 )
+            interrupted = "__interrupt__" in final_state
     except LLMUnavailable as exc:
         record_run_event(
             engine,
@@ -289,6 +418,10 @@ def plan_run(
             {"error": str(exc)},
         )
         return PlannerResult(status="retry")
+
+    if interrupted:
+        crashpoints.hit("after_interrupt_saved")
+        return PlannerResult(status="ready")
 
     outcome = final_state.get("plan_outcome")
     if outcome == "no_action":

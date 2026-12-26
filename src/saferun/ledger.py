@@ -482,8 +482,12 @@ def save_plan(
 
     If policy rejects the money action (refund/replacement):
     - No money action is saved.
-    - A ``request_rejected`` email is saved if policy permits one for that order.
+    - A ``request_rejected`` email is saved if policy permits one for that order,
+      except when ``rejected_reason == "order_already_actioned"`` (no email is saved).
     - A ``plan.rejected`` event is written in the same transaction.
+
+    If a saved money action requires approval (``status == "awaiting_approval"``):
+    - No email action is saved yet; the email is chosen and saved by ``approvals.decide``.
     """
     with engine.begin() as conn:
         assert_lease(conn, lease)
@@ -531,20 +535,24 @@ def save_plan(
                 proposal=proposal,
             )
             if rejected_reason is not None:
-                rejection_email_proposal = ActionProposal(
-                    action_type="email",
-                    order_id=proposal.order_id,
-                    template="request_rejected",
-                )
-                email_action, email_rejected_reason = _save_single_action_on_conn(
-                    conn,
-                    run_id=lease.run_id,
-                    customer_id=customer_id,
-                    customer_email=customer_email,
-                    proposal=rejection_email_proposal,
-                )
-                if email_action is not None:
-                    saved_actions.append(email_action)
+                if rejected_reason == "order_already_actioned":
+                    email_action = None
+                    email_rejected_reason = None
+                else:
+                    rejection_email_proposal = ActionProposal(
+                        action_type="email",
+                        order_id=proposal.order_id,
+                        template="request_rejected",
+                    )
+                    email_action, email_rejected_reason = _save_single_action_on_conn(
+                        conn,
+                        run_id=lease.run_id,
+                        customer_id=customer_id,
+                        customer_email=customer_email,
+                        proposal=rejection_email_proposal,
+                    )
+                    if email_action is not None:
+                        saved_actions.append(email_action)
                 _insert_run_event(
                     conn,
                     run_id=lease.run_id,
@@ -571,20 +579,22 @@ def save_plan(
             assert action is not None
             saved_actions.append(action)
 
-        for proposal in other_proposals:
-            action, rejected_reason = _save_single_action_on_conn(
-                conn,
-                run_id=lease.run_id,
-                customer_id=customer_id,
-                customer_email=customer_email,
-                proposal=proposal,
-                record_rejection=False,
-            )
-            if rejected_reason is not None:
-                # Roll back the entire plan transaction so no partial plan is committed.
-                raise PolicyRejected(rejected_reason)
-            assert action is not None
-            saved_actions.append(action)
+        has_awaiting_approval = any(a.status == "awaiting_approval" for a in saved_actions)
+        if not has_awaiting_approval:
+            for proposal in other_proposals:
+                action, rejected_reason = _save_single_action_on_conn(
+                    conn,
+                    run_id=lease.run_id,
+                    customer_id=customer_id,
+                    customer_email=customer_email,
+                    proposal=proposal,
+                    record_rejection=False,
+                )
+                if rejected_reason is not None:
+                    # Roll back the entire plan transaction so no partial plan is committed.
+                    raise PolicyRejected(rejected_reason)
+                assert action is not None
+                saved_actions.append(action)
 
         _insert_run_event(
             conn,
@@ -594,9 +604,7 @@ def save_plan(
                 "action_ids": [str(a.id) for a in saved_actions],
                 "action_types": [a.type for a in saved_actions],
                 "statuses": {a.type: a.status for a in saved_actions},
-                "has_awaiting_approval": any(
-                    a.status == "awaiting_approval" for a in saved_actions
-                ),
+                "has_awaiting_approval": has_awaiting_approval,
             },
         )
         return PlanSaveResult(outcome="saved", actions=tuple(saved_actions))

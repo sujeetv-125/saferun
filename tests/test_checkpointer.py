@@ -227,20 +227,17 @@ def test_current_lease_writes_reads_prunes_and_deletes(app_engine: Engine, app_d
         listed = list(saver.list({"configurable": {"thread_id": tid}}))
         assert len(listed) == 2
 
-        saver.prune([tid], strategy="keep_latest")
+        with pytest.raises(NotImplementedError):
+            saver.prune([tid], strategy="keep_latest")
+        with pytest.raises(NotImplementedError):
+            saver.prune([tid], strategy="delete")
 
     cps, blobs, writes = _snapshot_checkpoint_tables(app_engine)
-    assert [r.checkpoint_id for r in cps] == [cp2_id]
-    assert len(blobs) == 1
-    assert [r.checkpoint_id for r in writes] == [cp2_id]
+    assert [r.checkpoint_id for r in cps] == [cp1_id, cp2_id]
+    assert len(blobs) == 2
+    assert len(writes) == 2
 
-    with FencedPostgresSaver.from_conn_string(app_db_url, lease=lease) as saver:
-        saver.prune([tid], strategy="delete")
-    assert _snapshot_checkpoint_tables(app_engine) == ([], [], [])
-
-    # Delete via delete_thread as well.
-    _seed_two_checkpoints(app_db_url, lease)
-    assert len(_snapshot_checkpoint_tables(app_engine)[0]) == 2
+    # Delete via delete_thread.
     with FencedPostgresSaver.from_conn_string(app_db_url, lease=lease) as saver:
         saver.delete_thread(tid)
     assert _snapshot_checkpoint_tables(app_engine) == ([], [], [])
@@ -326,9 +323,9 @@ def test_stale_or_expired_lease_writes_nothing_through_any_write_method(
             )
         with pytest.raises(StaleLease):
             saver.delete_thread(tid)
-        with pytest.raises(StaleLease):
+        with pytest.raises(NotImplementedError):
             saver.prune([tid], strategy="keep_latest")
-        with pytest.raises(StaleLease):
+        with pytest.raises(NotImplementedError):
             saver.prune([tid], strategy="delete")
 
     after = _snapshot_checkpoint_tables(app_engine)
@@ -374,13 +371,13 @@ def test_wrong_thread_id_rejected_by_all_write_methods(app_engine: Engine, app_d
                 )
             with pytest.raises(ValueError, match="thread_id"):
                 saver.delete_thread(bad_id)
-            with pytest.raises(ValueError, match="thread_id"):
+            with pytest.raises(NotImplementedError):
                 saver.prune([bad_id], strategy="delete")
-            with pytest.raises(ValueError, match="thread_id"):
+            with pytest.raises(NotImplementedError):
                 saver.prune([bad_id], strategy="keep_latest")
 
         # Mixed sequence containing valid and wrong thread_id must also fail.
-        with pytest.raises(ValueError, match="thread_id"):
+        with pytest.raises(NotImplementedError):
             saver.prune([str(run_a), str(run_b)], strategy="delete")
 
     assert _snapshot_checkpoint_tables(app_engine) == before

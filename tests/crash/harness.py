@@ -72,6 +72,11 @@ AGENT_CRASH_POINTS: tuple[str, ...] = (
     "after_plan_saved",
 )
 
+AGENT_APPROVAL_CRASH_POINTS: tuple[str, ...] = (
+    "after_interrupt_saved",
+    "after_resume",
+)
+
 Scenario = Literal["refund_email", "replacement_email"]
 
 

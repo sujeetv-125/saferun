@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import make_url
 
+from saferun.approvals import decide
 from saferun.worker import job_id_for_run
 from tests.crash.harness import (
     AGENT_CRASH_POINTS,
@@ -27,6 +28,7 @@ from tests.crash.harness import (
     enqueue,
     ensure_and_reset_db,
     fetch_actions,
+    fetch_events,
     fetch_operations,
     fetch_run,
     flush_redis,
@@ -406,6 +408,175 @@ def test_agent_run_recovers_from_sigkill_at_crash_point(
         assert int(completed_run.fencing_token) == token_after_a + 1
         assert_agent_refund_invariants(app_engine, payments_engine, prepared, amount_cents=2000)
     finally:
+        if worker_b is not None:
+            worker_b.stop()
+        worker_a.stop()
+
+
+def test_agent_approval_recovers_from_sigkill_after_interrupt_saved(
+    app_engine: Engine,
+    app_db_url: str,
+    payments_engine: Engine,
+    payments_server: PaymentsServer,
+    redis_url: str,
+) -> None:
+    prepared = prepare_agent_run(app_engine, amount_cents=5001, price_cents=5001)
+    assert fetch_actions(app_engine, prepared.run_id) == []
+
+    worker_a = start_worker(
+        name="worker-a-after-interrupt-saved",
+        app_db_url=app_db_url,
+        payments_url=payments_server.base_url,
+        redis_url=redis_url,
+        crash_point="after_interrupt_saved",
+        crash_mode="kill",
+        wait_for_health=True,
+    )
+    worker_b = None
+    try:
+        enqueue(redis_url, prepared.run_id)
+        wait_for_sigkill(worker_a)
+
+        run_after_a = fetch_run(app_engine, prepared.run_id)
+        assert run_after_a.status == "running"
+        token_after_a = int(run_after_a.fencing_token)
+        assert token_after_a == 1
+        actions_after_a = fetch_actions(app_engine, prepared.run_id)
+        assert [(a.type, a.status, a.amount_cents) for a in actions_after_a] == [
+            ("refund", "awaiting_approval", 5001)
+        ]
+        assert fetch_operations(payments_engine) == []
+
+        worker_b = start_worker(
+            name="worker-b-recover-interrupt",
+            app_db_url=app_db_url,
+            payments_url=payments_server.base_url,
+            redis_url=redis_url,
+            crash_point=None,
+            wait_for_health=False,
+        )
+        waiting_run = wait_for_run_status(
+            app_engine,
+            prepared.run_id,
+            "waiting_approval",
+            watch_workers=(worker_b,),
+        )
+        assert int(waiting_run.fencing_token) == token_after_a + 1
+        assert fetch_operations(payments_engine) == []
+
+        refund_action = actions_after_a[0]
+        decision_result = decide(
+            refund_action.id,
+            refund_action.args_hash,
+            "approved",
+            "crash-approver",
+            engine=app_engine,
+            redis_url=redis_url,
+        )
+        assert decision_result.enqueued is True
+
+        completed_run = wait_for_run_status(
+            app_engine,
+            prepared.run_id,
+            "completed",
+            watch_workers=(worker_b,),
+        )
+        assert int(completed_run.fencing_token) == token_after_a + 2
+        assert_agent_refund_invariants(app_engine, payments_engine, prepared, amount_cents=5001)
+        approval_events = [
+            e for e in fetch_events(app_engine, prepared.run_id) if e.type == "approval.approved"
+        ]
+        assert len(approval_events) == 1
+    finally:
+        if worker_b is not None:
+            worker_b.stop()
+        worker_a.stop()
+
+
+def test_agent_approval_recovers_from_sigkill_after_resume(
+    app_engine: Engine,
+    app_db_url: str,
+    payments_engine: Engine,
+    payments_server: PaymentsServer,
+    redis_url: str,
+) -> None:
+    prepared = prepare_agent_run(app_engine, amount_cents=5001, price_cents=5001)
+
+    worker_a = start_worker(
+        name="worker-a-pause",
+        app_db_url=app_db_url,
+        payments_url=payments_server.base_url,
+        redis_url=redis_url,
+        crash_point=None,
+        wait_for_health=True,
+    )
+    worker_b = None
+    worker_c = None
+    try:
+        enqueue(redis_url, prepared.run_id)
+        waiting_run = wait_for_run_status(
+            app_engine,
+            prepared.run_id,
+            "waiting_approval",
+            watch_workers=(worker_a,),
+        )
+        assert int(waiting_run.fencing_token) == 1
+        worker_a.stop()
+
+        refund_actions = fetch_actions(app_engine, prepared.run_id)
+        assert [(a.type, a.status, a.amount_cents) for a in refund_actions] == [
+            ("refund", "awaiting_approval", 5001)
+        ]
+        assert fetch_operations(payments_engine) == []
+
+        decision_result = decide(
+            refund_actions[0].id,
+            refund_actions[0].args_hash,
+            "approved",
+            "crash-approver",
+            engine=app_engine,
+            redis_url=redis_url,
+            enqueue_fn=lambda _: None,
+        )
+        assert decision_result.enqueued is True
+
+        worker_b = start_worker(
+            name="worker-b-after-resume",
+            app_db_url=app_db_url,
+            payments_url=payments_server.base_url,
+            redis_url=redis_url,
+            crash_point="after_resume",
+            crash_mode="kill",
+            wait_for_health=True,
+        )
+        enqueue(redis_url, prepared.run_id)
+        wait_for_sigkill(worker_b)
+
+        run_after_b = fetch_run(app_engine, prepared.run_id)
+        assert run_after_b.status == "running"
+        token_after_b = int(run_after_b.fencing_token)
+        assert token_after_b == 2
+        assert fetch_operations(payments_engine) == []
+
+        worker_c = start_worker(
+            name="worker-c-recover-resume",
+            app_db_url=app_db_url,
+            payments_url=payments_server.base_url,
+            redis_url=redis_url,
+            crash_point=None,
+            wait_for_health=False,
+        )
+        completed_run = wait_for_run_status(
+            app_engine,
+            prepared.run_id,
+            "completed",
+            watch_workers=(worker_c,),
+        )
+        assert int(completed_run.fencing_token) == token_after_b + 1
+        assert_agent_refund_invariants(app_engine, payments_engine, prepared, amount_cents=5001)
+    finally:
+        if worker_c is not None:
+            worker_c.stop()
         if worker_b is not None:
             worker_b.stop()
         worker_a.stop()

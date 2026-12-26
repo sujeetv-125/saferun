@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-Step 6: LangGraph agent with fake LLM, fenced checkpointer, and policy gate (complete)
+Step 7 part 1: Human approval, LangGraph interrupt/resume, and devtools approval CLI (complete; real free-tier LLM deferred)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -146,11 +146,23 @@ Step 6: LangGraph agent with fake LLM, fenced checkpointer, and policy gate (com
   - Break test: changed `save_plan` in `src/saferun/ledger.py` to commit each action in its own transaction; failed `tests/test_agent.py::test_failure_saving_second_action_leaves_no_actions_at_all` (the `refund` action row remained committed; `1 failed in 1.35s`); restored
   - Initial full `uv run pytest -v` run: `2 failed, 294 passed, 4 warnings in 295.99s (0:04:55)` — the 2 new agent crash tests both hit `SIGKILL` and asserted `token_after_a == 2` instead of `1` (agent runs have no pre-saved actions, so setup acquires no lease). Fixed assertion to `1` for agent runs only; re-ran `uv run pytest -v tests/crash/test_crash_recovery.py -k agent_run` (`2 passed, 18 deselected in 29.41s`)
   - Verified `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`41 files already formatted`), `tests/test_agent.py` (`22 passed in 5.47s`), and `bash scripts/verify_step1.sh` (rebuilt image, `migrate` created all 4 checkpoint tables alongside `alembic_version -> 0003`, worker healthy, all checks passed)
+- Step 7 part 1 (human approval, LangGraph interrupt/resume, and fixes; no real LLM and no HTTP API):
+  - Updated `src/saferun/ledger.py` (`save_plan`): saves NO email when a saved money action has `status == "awaiting_approval"` (authorized behavior change); saves NO `request_rejected` email when policy rejects with `reason == "order_already_actioned"` (still emits `plan.rejected` so the run ends `"rejected"`)
+  - Created `src/saferun/approvals.py` (`decide(action_id, args_hash, decision, decided_by, ...)`): single transaction locking `runs` row `FOR UPDATE`, validating action exists, not already decided, run `waiting_approval`, money action `awaiting_approval`, matching `args_hash`, non-blank `decided_by`, and valid `decision` (specific `ApprovalError` subclass per refusal, zero DB changes). Inserts approval (passing caller's `args_hash`), sets action `approved`/`rejected`, saves code-chosen email (`refund_issued`, `replacement_sent`, or `request_rejected`), sets run `queued` (documented why this is the only lease-less write on `runs`), writes `approval.<decision>` event, and enqueues after commit (swallowing/logging enqueue failures so the reconciler recovers)
+  - Updated `src/saferun/agent.py`: read installed `langgraph.types.interrupt` and `Command` source plus `langgraph.pregel._loop` first; added conditional `approval` node after `save_plan` with `interrupt(...)` as the first statement with any effect; after resume, reads decision from PostgreSQL `approvals` table (never from the resume value); sends `Command(resume="resume")` when resuming normally; missing or already-finished checkpoints proceed directly without calling the LLM or duplicating work; added `after_interrupt_saved` and `after_resume` crash points strictly outside DB transactions
+  - Updated `src/saferun/executor.py`: a rejected money action ends the run `"rejected"` (not `"failed"`) once non-money actions (e.g., `request_rejected` email) succeed
+  - Updated `src/saferun/devtools.py`: `agent-all` skips tickets with active runs (`queued`, `running`, `waiting_approval`) and prints them; added `pending` (action id, args hash, type, amount, order, ticket subject), `approve <action_id> <args_hash>`, and `reject <action_id> <args_hash>` commands (with `create_agent_runs_for_seeded_tickets_with_skipped` and `list_pending_approvals` helpers)
+  - Updated `src/saferun/checkpoints.py`: `FencedPostgresSaver.prune` raises `NotImplementedError`; removed `langgraph.checkpoint.postgres.base` private imports (`PRUNE_DELETE_THREADS_SQL`, `PRUNE_SNAPSHOT_SQL`, `PRUNE_STRATEGIES`, `_execute`, `_keep_latest`, `_refuse_delta_threads`) and `_without_snapshot`
+  - Updated only the authorized `save_plan` email assertions in `tests/test_agent.py` (2 tests) and the `prune` assertions in `tests/test_checkpointer.py` (3 tests)
+  - Added `tests/test_approvals.py` (11 tests: E2E approve/reject for refund and replacement, all refusals changing nothing, two concurrent conflicting decisions with barrier, lost enqueue recovered by real reconciler worker, LLM call count = 1 across pause/resume and missing/finished checkpoints, spoofed `"approved"` resume value without an `approvals` row and overriding a rejected row, `order_already_actioned` sending no rejection email, and CLI `agent-all` skip + `pending`/`approve`/`reject`)
+  - Added `after_interrupt_saved` and `after_resume` real-worker `SIGKILL` crash tests in `tests/crash/harness.py` and `tests/crash/test_crash_recovery.py`
+  - Break test: temporarily removed `if action_row.args_hash != args_hash: raise ArgsHashMismatchError(...)` in `src/saferun/approvals.py`; failed `tests/test_approvals.py::test_decide_refusals_raise_specific_errors_and_change_nothing` and `tests/test_approvals.py::test_devtools_agent_all_skips_active_runs_and_pending_approve_reject_cli` (`IntegrityError` / `fk_approvals_action_args_hash` instead of `ArgsHashMismatchError`; `2 failed, 9 deselected in 4.43s`); restored
+  - Verified after last code change: `uv run pytest -v` (`309 passed, 4 warnings in 372.03s (0:06:12)`), `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`43 files already formatted`), and `bash scripts/verify_step1.sh` (all checks passed, `postgres alembic_version -> 0003`, worker healthy)
 
 ## Open items
-- Step 7: LangGraph interrupt and human approval flow (`waiting_approval` -> authenticated approval bound to `action_id` and `args_hash`, resume without re-calling LLM, and a real free-tier LLM provider).
+- Step 7 part 2: real free-tier LLM provider.
+- Step 8: FastAPI HTTP API, authentication (supplying `decided_by` to `approvals.decide`), SSE with reconnect, and rate limits.
 - Step 9: Demo timeouts — ARQ's `in_progress_timeout_s` recovery is `70s` at the default `JOB_TIMEOUT_SECONDS=60`; tune/document demo timeouts for the live crash demo UI.
-- Non-plan action rejections/failures in `executor.py` still end as `"failed"` (`plan.rejected` runs now end as `"rejected"` both with and without a `request_rejected` email).
 
 ## Image tags
 - App base image: `python:3.12-slim`
@@ -179,7 +191,7 @@ Step 6: LangGraph agent with fake LLM, fenced checkpointer, and policy gate (com
 - Could not directly confirm whether `arq-docs.helpmanual.io` matches ARQ `0.28.0` verbatim versus an earlier version (runtime behavior was verified against the installed `arq==0.28.0` source code instead).
 - Compatibility of `langgraph-checkpoint-postgres==3.3.0` with PostgreSQL `18.7` is now verified via `tests/test_checkpointer.py`, `tests/test_agent.py`, `tests/crash/test_crash_recovery.py`, and `scripts/verify_step1.sh` (`arq==0.28.0` with `redis==5.3.1` and Redis `8.12.2` also verified).
 - Could not confirm verbatim alignment between online LangGraph docs pages and installed `langgraph==1.3.6` / `langgraph-checkpoint-postgres==3.3.0` (web search returned general patterns only); exact APIs (`put`, `put_writes`, `delete_thread`, `prune`, `PRUNE_SNAPSHOT_SQL`, `CREATE INDEX CONCURRENTLY` in `setup()`, and default `durability="async"`) were verified directly from the installed package source.
-- The `python -m saferun.devtools agent-all` CLI entrypoint was not invoked as a subprocess (its DB helper `create_agent_runs_for_seeded_tickets` plus Redis `enqueue_run` and a real worker were tested in `tests/test_agent.py`).
+- The `python -m saferun.devtools agent-all`, `pending`, `approve`, and `reject` CLI entrypoints were verified as subprocesses in `tests/test_approvals.py`.
 - `postgres:18` `pg_upgrade --link` behavior was not tested.
 - Did not inspect built image layers/contents to prove `.env` was excluded from the build context beyond verifying `.dockerignore` patterns.
 - `uq_orders_id_customer_price` and `uq_actions_id_args_hash` cannot be directly violated via duplicate rows without hitting `pk_orders` / `pk_actions` first; their definitions are asserted via `pg_constraint`, and enforcement is exercised through `fk_actions_order_customer_price` and `fk_approvals_action_args_hash`.

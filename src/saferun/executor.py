@@ -442,12 +442,27 @@ async def process_run(
                     )
 
             final_statuses = set(statuses.values())
+            has_rejected_money = any(
+                a.type in ("refund", "replacement") and statuses[a.id] == "rejected"
+                for a in actions
+            )
+            non_money_all_succeeded = all(
+                statuses[a.id] == "succeeded"
+                for a in actions
+                if a.type not in ("refund", "replacement")
+            )
             if "failed" in final_statuses:
                 target_status = "failed"
             elif "awaiting_approval" in final_statuses:
                 target_status = "waiting_approval"
             elif final_statuses == {"succeeded"}:
                 target_status = "rejected" if plan_rejected else "completed"
+            elif (
+                has_rejected_money
+                and non_money_all_succeeded
+                and final_statuses <= {"rejected", "succeeded"}
+            ):
+                target_status = "rejected"
             else:
                 if stale_event.is_set():
                     return RunProcessResult(acquired=True, stale_lease=True)

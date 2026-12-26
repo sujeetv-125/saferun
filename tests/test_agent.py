@@ -392,11 +392,11 @@ def test_all_seeded_tickets_end_in_expected_state_via_worker_and_devtools(
     assert dave_statuses.count("completed") == 2
     assert dave_statuses.count("waiting_approval") == 2
 
-    # Verify Alice 5001 sent no refund and no refund_issued email.
+    # Verify Alice 5001 sent no refund and saved no email action.
     alice_5001_actions = fetch_actions(app_engine, ticket_to_run[TICKET_ALICE_5001])
     alice_5001_by_type = {a.type: a for a in alice_5001_actions}
     assert alice_5001_by_type["refund"].status == "awaiting_approval"
-    assert alice_5001_by_type["email"].status == "proposed"
+    assert "email" not in alice_5001_by_type
 
     # Verify rejected tickets saved no money action.
     for tid, expect_email in (
@@ -477,8 +477,7 @@ def test_waiting_approval_sends_no_refund_and_no_refund_issued_email(
     actions = {a.type: a for a in fetch_actions(app_engine, rid)}
     assert actions["refund"].status == "awaiting_approval"
     assert actions["refund"].order_id == oid
-    assert actions["email"].status == "proposed"
-    assert actions["email"].args["template"] == "refund_issued"
+    assert "email" not in actions
     assert fetch_operations(payments_engine) == []
 
 

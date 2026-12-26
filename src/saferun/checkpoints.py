@@ -15,14 +15,6 @@ from langgraph.checkpoint.base import (
     get_serializable_checkpoint_metadata,
 )
 from langgraph.checkpoint.postgres import PostgresSaver, _internal
-from langgraph.checkpoint.postgres.base import (
-    PRUNE_DELETE_THREADS_SQL,
-    PRUNE_SNAPSHOT_SQL,
-    PRUNE_STRATEGIES,
-    _execute,
-    _keep_latest,
-    _refuse_delta_threads,
-)
 from langgraph.checkpoint.serde.base import SerializerProtocol
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from psycopg import Connection, Cursor, Pipeline
@@ -59,19 +51,6 @@ def setup_checkpoints(database_url: str) -> None:
         PostgresSaver(conn).setup()
 
 
-def _without_snapshot(statements: Any) -> Any:
-    try:
-        item = next(statements)
-        while True:
-            if item[0] == PRUNE_SNAPSHOT_SQL:
-                item = statements.send([])
-                continue
-            reply = yield item
-            item = statements.send(reply)
-    except StopIteration:
-        return
-
-
 def _assert_lease_on_cursor(cur: Cursor[DictRow], lease: Lease) -> None:
     cur.execute(ASSERT_LEASE_SELECT_PSYCOPG, (lease.run_id,))
     row = cur.fetchone()
@@ -94,9 +73,10 @@ class FencedPostgresSaver(PostgresSaver):
     inside a single explicit transaction. Pipeline mode is rejected because
     fencing requires explicit transactional semantics.
 
-    Inherited async and unimplemented write methods (``aput``, ``aput_writes``,
-    ``adelete_thread``, ``aprune``, ``delete_for_runs``, ``adelete_for_runs``,
-    ``copy_thread``, ``acopy_thread``) raise ``NotImplementedError``.
+    Inherited async and unimplemented write methods (``prune``, ``aput``,
+    ``aput_writes``, ``adelete_thread``, ``aprune``, ``delete_for_runs``,
+    ``adelete_for_runs``, ``copy_thread``, ``acopy_thread``) raise
+    ``NotImplementedError``.
     """
 
     def __init__(
@@ -258,25 +238,5 @@ class FencedPostgresSaver(PostgresSaver):
         *,
         strategy: str = "keep_latest",
     ) -> None:
-        if isinstance(thread_ids, str):
-            raise TypeError("thread_ids must be a sequence of thread IDs, not a str")
-        if strategy not in PRUNE_STRATEGIES:
-            raise ValueError(f"Unknown prune strategy: {strategy!r}")
-        validated_ids = [self._validate_thread_id(t) for t in thread_ids]
-        if not validated_ids:
-            return
-        if strategy == "delete":
-            with self._fenced_cursor() as cur:
-                for sql in PRUNE_DELETE_THREADS_SQL:
-                    cur.execute(sql, (validated_ids,))
-            return
-
-        # keep_latest: omit SET TRANSACTION ISOLATION LEVEL REPEATABLE READ because
-        # PostgreSQL forbids SET TRANSACTION after SELECT ... FOR UPDATE; the runs row
-        # lock already serializes all fenced writers for this thread_id, and staying in
-        # READ COMMITTED lets FOR UPDATE see a concurrent takeover's committed token
-        # and raise StaleLease instead of SerializationFailure.
-        with self._fenced_cursor() as cur:
-            _execute(cur, _refuse_delta_threads(validated_ids))
-            for thread_id in validated_ids:
-                _execute(cur, _without_snapshot(_keep_latest(thread_id)))
+        del thread_ids, strategy
+        raise NotImplementedError("FencedPostgresSaver.prune is not implemented")
