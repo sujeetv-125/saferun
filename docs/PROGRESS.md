@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-2: App database schema, migrations, and seed data (complete)
+3: Mock payment service with idempotency and fault modes (complete)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -58,15 +58,32 @@
   - Added real PostgreSQL tests in `tests/test_db.py` targeting separate `saferun_test` DB rebuilt from migrations (fails rather than skips if unreachable; uses SQLAlchemy `URL` objects so tracebacks redact passwords), covering every named constraint/index/trigger, valid/blocked cases, two concurrent refunds on one order, `upgrade` -> `downgrade base` -> `upgrade head`, and idempotent seeding
   - Break test: temporarily removed `uq_actions_one_per_order` from `0001_initial_schema.py` and confirmed `uv run pytest -v` failed 4 tests (`test_uq_actions_one_per_order_blocks_refund_then_replacement`, `test_uq_actions_one_per_order_blocks_second_refund_while_unknown`, `test_concurrent_refunds_on_one_order_only_one_commits`, `test_upgrade_downgrade_base_upgrade_again`; 4 failed, 78 passed); restored the index and confirmed `82 passed`
   - Updated `.github/workflows/ci.yml` (`test` job runs a `postgres:18` service with `POSTGRES_DB=saferun_test` and `TEST_DATABASE_URL`) and `README.md` (test, lint, migration, and seed commands)
+- Part 1 fix (`4c9363d fix: make succeeded actions and approvals immutable`):
+  - Added hand-written migration `alembic/versions/0002_immutable_succeeded_and_approvals.py` (`revision = "0002"`, `down_revision = "0001"`) without editing migration `0001`:
+    - Updated `fn_actions_final_status()` so `succeeded` is final alongside `rejected` and `failed`, and `result` cannot change once `status = 'succeeded'`
+    - Added `fn_approvals_immutable()` and `trg_approvals_immutable` (`BEFORE UPDATE OR DELETE ON approvals FOR EACH ROW`)
+    - `downgrade()` drops the approvals trigger/function and restores the `0001` `fn_actions_final_status()` definition
+  - Extended `tests/test_db.py`: parametrized `succeeded` -> every other status rejected, `result` mutation rejected (JSON->JSON, JSON->NULL, NULL->JSON), second refund still blocked after failed status-change attempt, `approvals` UPDATE/DELETE rejected, and `test_upgrade_downgrade_base_upgrade_again` covering `0002 -> 0001 -> base -> head`
+  - Verified `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest -v` (`95 passed, 1 warning`)
+- Step 3 (mock payment service with idempotency and fault modes):
+  - Added `src/payments/db.py` (`get_database_url()`, `make_engine()` with `pool_size=20, max_overflow=20`) and expanded `src/payments/main.py` with zero imports from `saferun`
+  - Added hand-written Alembic setup `alembic_payments.ini`, `alembic_payments/env.py` (reads `DATABASE_URL` via `payments.db.get_database_url()`), `alembic_payments/script.py.mako`, and `alembic_payments/versions/0001_initial_schema.py` creating `operations` with named constraints (`pk_operations`, `uq_operations_idempotency_key`, `ck_operations_type`, `ck_operations_amount_cents`, `ck_operations_email_fields`, `ck_operations_template`) and NO uniqueness on `order_id`
+  - Implemented `POST /refunds`, `POST /replacements`, `POST /emails` (templates `refund_issued`, `replacement_sent`, `request_rejected`; nothing sent), `GET /operations` (oldest first), `GET /operations/{key}` (`404` if absent), strict integers (`StrictInt`), `extra="forbid"`, required non-blank `Idempotency-Key`, SHA-256 `request_hash` over `type` plus canonical JSON arguments, `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING` in one transaction, `Idempotent-Replayed: true` on matching replays, `409` on mismatch, validation errors before DB/fault touch
+  - Implemented in-memory fault injection (`POST /admin/faults`, `DELETE /admin/faults`) registered only when `FAULTS_ENABLED=true` (otherwise routes return `404`): `error_before_commit`, `error_after_commit`, `delay_before_commit`, `delay_after_commit`; applies to replays too; delays use `await asyncio.sleep(...)` outside any DB transaction
+  - Updated `Dockerfile` (copies `alembic_payments.ini` and `alembic_payments/`), `compose.yaml` (one-shot `payments-migrate`, `payments` waits on `service_completed_successfully`, `postgresql+psycopg://`, `FAULTS_ENABLED=${FAULTS_ENABLED:-false}`), `.env.example` (`FAULTS_ENABLED=false`), `scripts/verify_step1.sh` (checks `alembic_version` `0002` on `postgres`, `0001` and `operations` table on `payments-db`, and `POST /admin/faults` returns `404`), `README.md`, and `.github/workflows/ci.yml` (second `postgres:18` service `payments-db` on port `5433` for `payments_test`)
+  - Added `tests/test_payments.py` (real PostgreSQL `payments_test`, fails if unreachable): import isolation AST check, all constraints + no uniqueness on `order_id`, `upgrade -> downgrade base -> upgrade head`, all endpoints/replays/conflicts/canonical ordering/validation errors not consuming keys/two keys for one order, 20 concurrent requests with one key, concurrent same key with two different amounts (and ten distinct amounts), all 4 fault modes including `times` exhaustion + replay + non-blocking event loop + zero `idle in transaction` connections, disabled `404`s, and a real `uvicorn` subprocess with `delay_after_commit` where `httpx` times out and retries with the same key
+  - Break test: temporarily removed `if existing.request_hash != request_hash:` check in `src/payments/main.py` and confirmed `uv run pytest -v` failed 3 tests (`test_idempotency_conflict_different_args_or_endpoint`, `test_concurrent_same_key_two_different_amounts_one_succeeds_rest_409`, `test_concurrent_same_key_ten_distinct_amounts_one_succeeds_rest_409`; `3 failed, 125 passed`); restored it and confirmed `128 passed`
+  - Verified `uv run pytest -v` (`128 passed, 1 warning`), `uv run ruff check .`, `uv run ruff format --check .`, and `bash scripts/verify_step1.sh` (all checks OK)
 
 ## Open items
+- Note for Step 4: "a timeout or 5xx means unknown, never failed".
 - Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is intentionally NOT enforced in Step 2. Must be enforced in Steps 4 and 6 (including concurrency protection).
-- Payments database schema and migrations come in Step 3 (`payments-db` was not modified in Step 2).
+- Action ledger, job leases, fencing, worker, and reconciler come in Step 4.
 
 ## Image tags
 - App base image: `python:3.12-slim`
 - `uv` binary stage: `ghcr.io/astral-sh/uv:0.13.14` (matches local `uv --version`: `0.13.14`)
-- App image (shared by `migrate`, `api`, and `payments`): `saferun-app:local`
+- App image (shared by `migrate`, `payments-migrate`, `api`, and `payments`): `saferun-app:local`
 - `postgres` and `payments-db`: `postgres:18` (resolved to PostgreSQL `18.7 (Debian 18.7-1.pgdg13+5)`, `PGDATA=/var/lib/postgresql/18/docker`, volume target `/var/lib/postgresql`)
 - `redis`: `redis:8` (resolved to Redis server `8.12.2`)
 
@@ -80,9 +97,12 @@
 - Read `DATABASE_URL` directly inside `alembic/env.py` via `create_engine(..., poolclass=pool.NullPool)` instead of writing it into `alembic.ini` (avoids storing credentials in config files and avoids `configparser` `%`-escaping pitfalls).
 - Used `postgresql+psycopg://` explicitly in `compose.yaml` (for `migrate` and `api`) and CI. (SQLAlchemy 2.1 also defaults bare `postgresql://` to `psycopg`.)
 - Protected `actions.id` in `trg_actions_immutable` in addition to the 10 listed immutable columns (`run_id`, `type`, `customer_id`, `order_id`, `order_price_cents`, `amount_cents`, `args`, `args_hash`, `idempotency_key`, `is_auto`) and `DELETE`.
+- Conditionally registered `/admin/faults` routes inside `create_app()` only when `FAULTS_ENABLED=true`, so requests with any body or method return `404` when disabled.
+- Used `async def` handlers with `await asyncio.sleep(...)` and `run_in_threadpool` (with `pool_size=20, max_overflow=20` on `payments` engine) so delays neither block the event loop nor hold a database transaction open, while 20 concurrent requests hit PostgreSQL genuinely in parallel.
 
 ## Unverified points
-- `api` and `payments` web handlers do not yet read `DATABASE_URL`, `REDIS_URL`, or `DEMO_MODE` (`migrate` and `seed` do read `DATABASE_URL`).
+- `api` web handlers do not yet read `DATABASE_URL`, `REDIS_URL`, or `DEMO_MODE` (`migrate`, `seed`, `payments-migrate`, and `payments` do read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`).
+- `FAULTS_ENABLED=true` inside the Docker Compose `payments` container was not toggled live (tested in pytest with `create_app(..., faults_enabled=True)` and a real `uvicorn` subprocess); `verify_step1.sh` verified the default `FAULTS_ENABLED=false` returns `404`.
 - URL-encoding of special characters in DB passwords inside `DATABASE_URL` was not tested (local `.env` uses hex passwords; CI `test` job uses `postgres`).
 - Compatibility of upcoming libraries (`arq`, `langgraph-checkpoint-postgres`) with PostgreSQL `18.7` and Redis `8.12.2` is not yet verified.
 - `postgres:18` `pg_upgrade --link` behavior was not tested.

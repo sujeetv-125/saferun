@@ -17,6 +17,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 COPY alembic.ini ./
 COPY alembic ./alembic
+COPY alembic_payments.ini ./
+COPY alembic_payments ./alembic_payments
 RUN uv sync --frozen --no-dev
 
 RUN groupadd --system app \

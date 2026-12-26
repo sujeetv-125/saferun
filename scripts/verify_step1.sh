@@ -100,10 +100,78 @@ check_redis() {
   echo "OK: redis PING -> $result"
 }
 
+check_alembic_version() {
+  local service="$1"
+  local expected_rev="$2"
+  local result
+
+  if ! result="$(docker compose exec -T "$service" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT version_num FROM alembic_version"')"; then
+    echo "FAIL: $service alembic_version query failed" >&2
+    failures=$((failures + 1))
+    return
+  fi
+
+  result="${result%$'\r'}"
+  if [[ "$result" != "$expected_rev" ]]; then
+    echo "FAIL: $service alembic_version returned '$result' (expected '$expected_rev')" >&2
+    failures=$((failures + 1))
+    return
+  fi
+
+  echo "OK: $service alembic_version -> $result"
+}
+
+check_table_exists() {
+  local service="$1"
+  local table="$2"
+  local result
+
+  if ! result="$(docker compose exec -T "$service" sh -c "psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -tAc \"SELECT to_regclass('public.$table')\" ")"; then
+    echo "FAIL: $service table check for $table failed" >&2
+    failures=$((failures + 1))
+    return
+  fi
+
+  result="${result%$'\r'}"
+  if [[ "$result" != "$table" ]]; then
+    echo "FAIL: $service expected table '$table', got '$result'" >&2
+    failures=$((failures + 1))
+    return
+  fi
+
+  echo "OK: $service table $table exists"
+}
+
+check_http_status() {
+  local name="$1"
+  local method="$2"
+  local url="$3"
+  local expected_code="$4"
+  local http_code
+
+  if ! http_code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -X "$method" "$url")"; then
+    echo "FAIL: $name ($method $url) request failed" >&2
+    failures=$((failures + 1))
+    return
+  fi
+
+  if [[ "$http_code" != "$expected_code" ]]; then
+    echo "FAIL: $name ($method $url) returned HTTP $http_code (expected $expected_code)" >&2
+    failures=$((failures + 1))
+    return
+  fi
+
+  echo "OK: $name ($method $url) -> HTTP $http_code"
+}
+
 check_health "api" "http://127.0.0.1:8000/health" '{"status":"ok","service":"api"}'
 check_health "payments" "http://127.0.0.1:8001/health" '{"status":"ok","service":"payments"}'
 check_postgres "postgres"
 check_postgres "payments-db"
+check_alembic_version "postgres" "0002"
+check_alembic_version "payments-db" "0001"
+check_table_exists "payments-db" "operations"
+check_http_status "payments faults disabled" "POST" "http://127.0.0.1:8001/admin/faults" "404"
 check_redis
 
 if [[ "$failures" -ne 0 ]]; then
@@ -111,4 +179,4 @@ if [[ "$failures" -ne 0 ]]; then
   exit 1
 fi
 
-echo "All Step 1 checks passed."
+echo "All Step 1-3 verification checks passed."
