@@ -93,7 +93,7 @@ def _get_action_by_run_and_type(
 
 def _lock_customer(conn: Connection, customer_id: UUID) -> None:
     conn.execute(
-        text("SELECT id FROM customers WHERE id = :customer_id FOR UPDATE"),
+        text("SELECT id FROM customers WHERE id = :customer_id FOR NO KEY UPDATE"),
         {"customer_id": customer_id},
     ).one()
 

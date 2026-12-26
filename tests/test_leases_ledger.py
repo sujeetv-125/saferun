@@ -1131,6 +1131,112 @@ def test_concurrent_one_per_order_raises_policy_rejected_with_event(
     assert events[0]["payload"]["reason"] == "order_already_actioned"
 
 
+def test_concurrent_refund_and_replacement_on_same_order_no_deadlock(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cid = _create_customer(engine)
+    oid = _create_order(engine, cid, price_cents=2000)
+    _, r_refund = _create_ticket_and_run(engine, cid, order_ref=str(oid))
+    _, r_replacement = _create_ticket_and_run(engine, cid, order_ref=str(oid))
+    l_refund = acquire(engine, r_refund, "w-refund", ttl=30)
+    l_replacement = acquire(engine, r_replacement, "w-replacement", ttl=30)
+    assert l_refund is not None and l_replacement is not None
+
+    # Force overlap: refund holds the customer lock and pauses after
+    # _has_active_order_action; replacement runs _has_active_order_action and
+    # inserts into actions for the same order while refund still holds the lock.
+    real_check = ledger._has_active_order_action
+    real_sum = ledger._sum_auto_refunds
+    refund_holds_lock = threading.Event()
+    replacement_entering_insert = threading.Event()
+    replacement_done = threading.Event()
+
+    def synced_check(conn: Connection, order_id: uuid.UUID) -> bool:
+        result = real_check(conn, order_id)
+        if threading.current_thread().name == "refund-thread":
+            refund_holds_lock.set()
+        else:
+            assert refund_holds_lock.wait(timeout=5.0)
+            replacement_entering_insert.set()
+        return result
+
+    def synced_sum(conn: Connection, customer_id: uuid.UUID) -> int:
+        total = real_sum(conn, customer_id)
+        assert replacement_entering_insert.wait(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not replacement_done.is_set():
+            with engine.connect() as probe:
+                waiting = probe.execute(
+                    text(
+                        """
+                        SELECT 1
+                        FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND pid <> pg_backend_pid()
+                          AND wait_event_type = 'Lock'
+                          AND query LIKE '%INSERT INTO actions%'
+                        LIMIT 1
+                        """
+                    )
+                ).fetchone()
+            if waiting is not None:
+                break
+            time.sleep(0.01)
+        return total
+
+    monkeypatch.setattr(ledger, "_has_active_order_action", synced_check)
+    monkeypatch.setattr(ledger, "_sum_auto_refunds", synced_sum)
+
+    outcomes: list[tuple[str, str, uuid.UUID, Any]] = []
+    lock = threading.Lock()
+
+    def run_refund() -> None:
+        try:
+            save_action(engine, l_refund, "refund", order_id=oid, amount_cents=2000)
+            entry: tuple[str, str, uuid.UUID, Any] = ("refund", "saved", r_refund, None)
+        except PolicyRejected as exc:
+            entry = ("refund", "rejected", r_refund, exc.reason)
+        except BaseException as exc:
+            entry = ("refund", "error", r_refund, exc)
+        with lock:
+            outcomes.append(entry)
+
+    def run_replacement() -> None:
+        try:
+            save_action(engine, l_replacement, "replacement", order_id=oid)
+            entry: tuple[str, str, uuid.UUID, Any] = ("replacement", "saved", r_replacement, None)
+        except PolicyRejected as exc:
+            entry = ("replacement", "rejected", r_replacement, exc.reason)
+        except BaseException as exc:
+            entry = ("replacement", "error", r_replacement, exc)
+        finally:
+            replacement_done.set()
+        with lock:
+            outcomes.append(entry)
+
+    t_refund = threading.Thread(target=run_refund, name="refund-thread")
+    t_replacement = threading.Thread(target=run_replacement, name="replacement-thread")
+    t_refund.start()
+    t_replacement.start()
+    t_refund.join(timeout=15)
+    t_replacement.join(timeout=15)
+    assert not t_refund.is_alive() and not t_replacement.is_alive()
+
+    errors = [o for o in outcomes if o[1] == "error"]
+    assert errors == [], f"Unexpected error(s): {errors!r}"
+    saved = [o for o in outcomes if o[1] == "saved"]
+    rejected = [o for o in outcomes if o[1] == "rejected"]
+    assert len(saved) == 1, outcomes
+    assert len(rejected) == 1, outcomes
+    assert rejected[0][3] == "order_already_actioned"
+
+    events = _fetch_run_events(engine, rejected[0][2])
+    assert len(events) == 1
+    assert events[0]["type"] == "action.rejected"
+    assert events[0]["payload"]["reason"] == "order_already_actioned"
+
+
 # --- S4 concurrent cap test ---
 
 
