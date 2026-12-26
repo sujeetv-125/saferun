@@ -1,4 +1,5 @@
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -8,9 +9,10 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import IntegrityError
 
 from saferun.leases import Lease, _insert_run_event, assert_lease
-from saferun.policy import PolicyOrder, PolicyRejected, evaluate_action_policy
+from saferun.policy import PolicyDecision, PolicyOrder, PolicyRejected, evaluate_action_policy
 
 ALLOWED_FINISH_OUTCOMES = frozenset({"succeeded", "failed", "unknown"})
+PLAN_EVENT_TYPES = ("plan.saved", "plan.rejected", "plan.no_action")
 
 
 class ActionNotFound(LookupError):
@@ -47,6 +49,22 @@ class ExecutionTicket:
     args: dict[str, Any]
     args_hash: str
     idempotency_key: str
+
+
+@dataclass(frozen=True)
+class ActionProposal:
+    action_type: str
+    order_id: UUID | None = None
+    amount_cents: int | None = None
+    template: str | None = None
+
+
+@dataclass(frozen=True)
+class PlanSaveResult:
+    outcome: str
+    actions: tuple[ActionRecord, ...]
+    rejected_reason: str | None = None
+    already_planned: bool = False
 
 
 def _row_to_action(row: Any) -> ActionRecord:
@@ -170,6 +188,251 @@ def _has_matching_approval(conn: Connection, action_id: UUID, args_hash: str) ->
     return row is not None
 
 
+def _load_run_context(conn: Connection, run_id: UUID) -> tuple[UUID, str]:
+    ctx = conn.execute(
+        text(
+            """
+            SELECT t.customer_id, c.email
+            FROM runs r
+            JOIN tickets t ON t.id = r.ticket_id
+            JOIN customers c ON c.id = t.customer_id
+            WHERE r.id = :run_id
+            """
+        ),
+        {"run_id": run_id},
+    ).one()
+    return ctx.customer_id, ctx.email
+
+
+def _load_run_actions_on_conn(conn: Connection, run_id: UUID) -> list[ActionRecord]:
+    rows = conn.execute(
+        text(
+            """
+            SELECT id, run_id, type, customer_id, order_id, order_price_cents,
+                   amount_cents, args, args_hash, idempotency_key,
+                   is_auto, status, result, created_at, updated_at
+            FROM actions
+            WHERE run_id = :run_id
+            ORDER BY
+                CASE WHEN type IN ('refund', 'replacement') THEN 0 ELSE 1 END,
+                type,
+                created_at,
+                id
+            """
+        ),
+        {"run_id": run_id},
+    ).all()
+    return [_row_to_action(row) for row in rows]
+
+
+def _get_existing_plan_event(conn: Connection, run_id: UUID) -> str | None:
+    return conn.execute(
+        text(
+            """
+            SELECT type
+            FROM run_events
+            WHERE run_id = :run_id
+              AND type IN ('plan.saved', 'plan.rejected', 'plan.no_action')
+            ORDER BY id ASC
+            LIMIT 1
+            """
+        ),
+        {"run_id": run_id},
+    ).scalar_one_or_none()
+
+
+def _evaluate_proposal_on_conn(
+    conn: Connection,
+    *,
+    customer_id: UUID,
+    customer_email: str,
+    action_type: str,
+    order_id: UUID | None,
+    amount_cents: int | None,
+    template: str | None,
+) -> PolicyDecision:
+    if action_type == "refund":
+        # S4: serialize auto-cap checks per customer.
+        _lock_customer(conn, customer_id)
+
+    db_now: datetime = conn.execute(text("SELECT clock_timestamp()")).scalar_one()
+
+    order: PolicyOrder | None = None
+    if order_id is not None:
+        if not isinstance(order_id, UUID):
+            raise PolicyRejected("invalid_order_id")
+        order = _get_order(conn, order_id)
+
+    has_active_order_action = False
+    if action_type in ("refund", "replacement") and order is not None:
+        if order.customer_id == customer_id:
+            has_active_order_action = _has_active_order_action(conn, order.id)
+
+    existing_auto_refunds_cents = 0
+    if action_type == "refund":
+        existing_auto_refunds_cents = _sum_auto_refunds(conn, customer_id)
+
+    return evaluate_action_policy(
+        action_type=action_type,
+        customer_id=customer_id,
+        customer_email=customer_email,
+        order=order,
+        order_id=order_id,
+        amount_cents=amount_cents,
+        template=template,
+        now=db_now,
+        has_active_order_action=has_active_order_action,
+        existing_auto_refunds_cents=existing_auto_refunds_cents,
+    )
+
+
+def _record_action_rejected(
+    conn: Connection,
+    *,
+    run_id: UUID,
+    action_type: str,
+    order_id: UUID | None,
+    amount_cents: int | None,
+    template: str | None,
+    reason: str,
+) -> None:
+    _insert_run_event(
+        conn,
+        run_id=run_id,
+        event_type="action.rejected",
+        payload={
+            "type": action_type,
+            "order_id": str(order_id) if isinstance(order_id, UUID) else None,
+            "amount_cents": amount_cents if type(amount_cents) is int else None,
+            "template": template,
+            "reason": reason,
+        },
+    )
+
+
+def _insert_action_on_conn(
+    conn: Connection,
+    *,
+    run_id: UUID,
+    decision: PolicyDecision,
+) -> tuple[ActionRecord | None, str | None, bool]:
+    """Insert a validated action using a savepoint.
+
+    Returns ``(action, rejected_reason, already_existed)``.
+    """
+    idempotency_key = f"{run_id}:{decision.action_type}"
+    try:
+        with conn.begin_nested():
+            row = conn.execute(
+                text(
+                    """
+                    INSERT INTO actions (
+                        run_id, type, customer_id, order_id, order_price_cents,
+                        amount_cents, args, args_hash, idempotency_key,
+                        is_auto, status
+                    )
+                    VALUES (
+                        :run_id, :type, :customer_id, :order_id, :order_price_cents,
+                        :amount_cents, CAST(:args AS jsonb), :args_hash, :idempotency_key,
+                        :is_auto, :status
+                    )
+                    RETURNING id, run_id, type, customer_id, order_id, order_price_cents,
+                              amount_cents, args, args_hash, idempotency_key,
+                              is_auto, status, result, created_at, updated_at
+                    """
+                ),
+                {
+                    "run_id": run_id,
+                    "type": decision.action_type,
+                    "customer_id": decision.customer_id,
+                    "order_id": decision.order_id,
+                    "order_price_cents": decision.order_price_cents,
+                    "amount_cents": decision.amount_cents,
+                    "args": json.dumps(decision.args),
+                    "args_hash": decision.args_hash,
+                    "idempotency_key": idempotency_key,
+                    "is_auto": decision.is_auto,
+                    "status": decision.status,
+                },
+            ).one()
+    except IntegrityError as exc:
+        cname = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+        if cname == "uq_actions_one_per_order":
+            return None, "order_already_actioned", False
+        if cname == "uq_actions_run_id_type":
+            existing = _get_action_by_run_and_type(conn, run_id, decision.action_type)
+            if existing is not None:
+                return existing, None, True
+            raise
+        raise
+    action = _row_to_action(row)
+    _insert_run_event(
+        conn,
+        run_id=run_id,
+        event_type="action.saved",
+        payload={
+            "action_id": str(action.id),
+            "type": action.type,
+            "status": action.status,
+            "is_auto": action.is_auto,
+            "idempotency_key": action.idempotency_key,
+            "args_hash": action.args_hash,
+            "reason": decision.auto_downgrade_reason,
+        },
+    )
+    return action, None, False
+
+
+def _save_single_action_on_conn(
+    conn: Connection,
+    *,
+    run_id: UUID,
+    customer_id: UUID,
+    customer_email: str,
+    proposal: ActionProposal,
+    record_rejection: bool = True,
+) -> tuple[ActionRecord | None, str | None]:
+    try:
+        decision = _evaluate_proposal_on_conn(
+            conn,
+            customer_id=customer_id,
+            customer_email=customer_email,
+            action_type=proposal.action_type,
+            order_id=proposal.order_id,
+            amount_cents=proposal.amount_cents,
+            template=proposal.template,
+        )
+    except PolicyRejected as exc:
+        if record_rejection:
+            _record_action_rejected(
+                conn,
+                run_id=run_id,
+                action_type=proposal.action_type,
+                order_id=proposal.order_id,
+                amount_cents=proposal.amount_cents,
+                template=proposal.template,
+                reason=exc.reason,
+            )
+        return None, exc.reason
+
+    action, rejected_reason, _ = _insert_action_on_conn(
+        conn,
+        run_id=run_id,
+        decision=decision,
+    )
+    if rejected_reason is not None and record_rejection:
+        _record_action_rejected(
+            conn,
+            run_id=run_id,
+            action_type=decision.action_type,
+            order_id=decision.order_id,
+            amount_cents=decision.amount_cents,
+            template=None,
+            reason=rejected_reason,
+        )
+    return action, rejected_reason
+
+
 def save_action(
     engine: Engine,
     lease: Lease,
@@ -187,152 +450,156 @@ def save_action(
         if existing is not None:
             return existing
 
-        ctx = conn.execute(
-            text(
-                """
-                SELECT t.customer_id, c.email
-                FROM runs r
-                JOIN tickets t ON t.id = r.ticket_id
-                JOIN customers c ON c.id = t.customer_id
-                WHERE r.id = :run_id
-                """
-            ),
-            {"run_id": lease.run_id},
-        ).one()
-        customer_id: UUID = ctx.customer_id
-        customer_email: str = ctx.email
-
-        try:
-            if action_type == "refund":
-                # S4: serialize auto-cap checks per customer.
-                _lock_customer(conn, customer_id)
-
-            db_now: datetime = conn.execute(text("SELECT clock_timestamp()")).scalar_one()
-
-            order: PolicyOrder | None = None
-            if order_id is not None:
-                if not isinstance(order_id, UUID):
-                    raise PolicyRejected("invalid_order_id")
-                order = _get_order(conn, order_id)
-
-            has_active_order_action = False
-            if action_type in ("refund", "replacement") and order is not None:
-                if order.customer_id == customer_id:
-                    has_active_order_action = _has_active_order_action(conn, order.id)
-
-            existing_auto_refunds_cents = 0
-            if action_type == "refund":
-                existing_auto_refunds_cents = _sum_auto_refunds(conn, customer_id)
-
-            decision = evaluate_action_policy(
+        customer_id, customer_email = _load_run_context(conn, lease.run_id)
+        action, rejected_reason = _save_single_action_on_conn(
+            conn,
+            run_id=lease.run_id,
+            customer_id=customer_id,
+            customer_email=customer_email,
+            proposal=ActionProposal(
                 action_type=action_type,
-                customer_id=customer_id,
-                customer_email=customer_email,
-                order=order,
                 order_id=order_id,
                 amount_cents=amount_cents,
                 template=template,
-                now=db_now,
-                has_active_order_action=has_active_order_action,
-                existing_auto_refunds_cents=existing_auto_refunds_cents,
-            )
-        except PolicyRejected as exc:
-            rejected_reason = exc.reason
-            _insert_run_event(
-                conn,
-                run_id=lease.run_id,
-                event_type="action.rejected",
-                payload={
-                    "type": action_type,
-                    "order_id": str(order_id) if isinstance(order_id, UUID) else None,
-                    "amount_cents": amount_cents if type(amount_cents) is int else None,
-                    "template": template,
-                    "reason": exc.reason,
-                },
-            )
-        else:
-            idempotency_key = f"{lease.run_id}:{decision.action_type}"
-            try:
-                with conn.begin_nested():
-                    row = conn.execute(
-                        text(
-                            """
-                            INSERT INTO actions (
-                                run_id, type, customer_id, order_id, order_price_cents,
-                                amount_cents, args, args_hash, idempotency_key,
-                                is_auto, status
-                            )
-                            VALUES (
-                                :run_id, :type, :customer_id, :order_id, :order_price_cents,
-                                :amount_cents, CAST(:args AS jsonb), :args_hash, :idempotency_key,
-                                :is_auto, :status
-                            )
-                            RETURNING id, run_id, type, customer_id, order_id, order_price_cents,
-                                      amount_cents, args, args_hash, idempotency_key,
-                                      is_auto, status, result, created_at, updated_at
-                            """
-                        ),
-                        {
-                            "run_id": lease.run_id,
-                            "type": decision.action_type,
-                            "customer_id": decision.customer_id,
-                            "order_id": decision.order_id,
-                            "order_price_cents": decision.order_price_cents,
-                            "amount_cents": decision.amount_cents,
-                            "args": json.dumps(decision.args),
-                            "args_hash": decision.args_hash,
-                            "idempotency_key": idempotency_key,
-                            "is_auto": decision.is_auto,
-                            "status": decision.status,
-                        },
-                    ).one()
-            except IntegrityError as exc:
-                cname = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-                if cname == "uq_actions_one_per_order":
-                    rejected_reason = "order_already_actioned"
-                    _insert_run_event(
-                        conn,
-                        run_id=lease.run_id,
-                        event_type="action.rejected",
-                        payload={
-                            "type": decision.action_type,
-                            "order_id": str(decision.order_id),
-                            "amount_cents": decision.amount_cents,
-                            "template": None,
-                            "reason": rejected_reason,
-                        },
-                    )
-                elif cname == "uq_actions_run_id_type":
-                    existing = _get_action_by_run_and_type(
-                        conn,
-                        lease.run_id,
-                        decision.action_type,
-                    )
-                    if existing is not None:
-                        return existing
-                    raise
-                else:
-                    raise
-            else:
-                action = _row_to_action(row)
-                _insert_run_event(
-                    conn,
-                    run_id=lease.run_id,
-                    event_type="action.saved",
-                    payload={
-                        "action_id": str(action.id),
-                        "type": action.type,
-                        "status": action.status,
-                        "is_auto": action.is_auto,
-                        "idempotency_key": action.idempotency_key,
-                        "args_hash": action.args_hash,
-                        "reason": decision.auto_downgrade_reason,
-                    },
-                )
-                return action
+            ),
+        )
+        if action is not None:
+            return action
 
     assert rejected_reason is not None
     raise PolicyRejected(rejected_reason)
+
+
+def save_plan(
+    engine: Engine,
+    lease: Lease,
+    proposals: Sequence[ActionProposal],
+) -> PlanSaveResult:
+    """Validate and persist all planned actions plus a plan event in ONE fenced transaction.
+
+    Reuses the exact same policy evaluation, customer row locking, savepoint handling,
+    and action insertion helpers as ``save_action``.
+
+    If policy rejects the money action (refund/replacement):
+    - No money action is saved.
+    - A ``request_rejected`` email is saved if policy permits one for that order.
+    - A ``plan.rejected`` event is written in the same transaction.
+    """
+    with engine.begin() as conn:
+        assert_lease(conn, lease)
+
+        existing_actions = _load_run_actions_on_conn(conn, lease.run_id)
+        existing_event = _get_existing_plan_event(conn, lease.run_id)
+        if existing_actions or existing_event is not None:
+            if existing_event == "plan.no_action":
+                outcome = "no_action"
+            elif existing_event == "plan.rejected":
+                outcome = "rejected"
+            else:
+                outcome = "saved"
+            return PlanSaveResult(
+                outcome=outcome,
+                actions=tuple(existing_actions),
+                already_planned=True,
+            )
+
+        if not proposals:
+            _insert_run_event(
+                conn,
+                run_id=lease.run_id,
+                event_type="plan.no_action",
+                payload={"reason": "intent_none"},
+            )
+            return PlanSaveResult(outcome="no_action", actions=())
+
+        customer_id, customer_email = _load_run_context(conn, lease.run_id)
+        ordered = sorted(
+            proposals,
+            key=lambda p: 0 if p.action_type in ("refund", "replacement") else 1,
+        )
+
+        money_proposals = [p for p in ordered if p.action_type in ("refund", "replacement")]
+        other_proposals = [p for p in ordered if p.action_type not in ("refund", "replacement")]
+        saved_actions: list[ActionRecord] = []
+
+        for proposal in money_proposals:
+            action, rejected_reason = _save_single_action_on_conn(
+                conn,
+                run_id=lease.run_id,
+                customer_id=customer_id,
+                customer_email=customer_email,
+                proposal=proposal,
+            )
+            if rejected_reason is not None:
+                rejection_email_proposal = ActionProposal(
+                    action_type="email",
+                    order_id=proposal.order_id,
+                    template="request_rejected",
+                )
+                email_action, email_rejected_reason = _save_single_action_on_conn(
+                    conn,
+                    run_id=lease.run_id,
+                    customer_id=customer_id,
+                    customer_email=customer_email,
+                    proposal=rejection_email_proposal,
+                )
+                if email_action is not None:
+                    saved_actions.append(email_action)
+                _insert_run_event(
+                    conn,
+                    run_id=lease.run_id,
+                    event_type="plan.rejected",
+                    payload={
+                        "rejected_type": proposal.action_type,
+                        "reason": rejected_reason,
+                        "order_id": (
+                            str(proposal.order_id) if isinstance(proposal.order_id, UUID) else None
+                        ),
+                        "amount_cents": (
+                            proposal.amount_cents if type(proposal.amount_cents) is int else None
+                        ),
+                        "rejection_email_saved": email_action is not None,
+                        "rejection_email_rejected_reason": email_rejected_reason,
+                        "action_ids": [str(a.id) for a in saved_actions],
+                    },
+                )
+                return PlanSaveResult(
+                    outcome="rejected",
+                    actions=tuple(saved_actions),
+                    rejected_reason=rejected_reason,
+                )
+            assert action is not None
+            saved_actions.append(action)
+
+        for proposal in other_proposals:
+            action, rejected_reason = _save_single_action_on_conn(
+                conn,
+                run_id=lease.run_id,
+                customer_id=customer_id,
+                customer_email=customer_email,
+                proposal=proposal,
+                record_rejection=False,
+            )
+            if rejected_reason is not None:
+                # Roll back the entire plan transaction so no partial plan is committed.
+                raise PolicyRejected(rejected_reason)
+            assert action is not None
+            saved_actions.append(action)
+
+        _insert_run_event(
+            conn,
+            run_id=lease.run_id,
+            event_type="plan.saved",
+            payload={
+                "action_ids": [str(a.id) for a in saved_actions],
+                "action_types": [a.type for a in saved_actions],
+                "statuses": {a.type: a.status for a in saved_actions},
+                "has_awaiting_approval": any(
+                    a.status == "awaiting_approval" for a in saved_actions
+                ),
+            },
+        )
+        return PlanSaveResult(outcome="saved", actions=tuple(saved_actions))
 
 
 def start_execution(engine: Engine, lease: Lease, action_id: UUID) -> ExecutionTicket:

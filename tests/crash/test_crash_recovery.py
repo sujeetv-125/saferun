@@ -13,6 +13,7 @@ from sqlalchemy.engine import make_url
 
 from saferun.worker import job_id_for_run
 from tests.crash.harness import (
+    AGENT_CRASH_POINTS,
     ALEMBIC_INI,
     ALEMBIC_PAYMENTS_INI,
     APP_TEST_DB_NAME,
@@ -21,6 +22,7 @@ from tests.crash.harness import (
     REPLACEMENT_EMAIL_CRASH_POINTS,
     PaymentsServer,
     Scenario,
+    assert_agent_refund_invariants,
     assert_run_invariants,
     enqueue,
     ensure_and_reset_db,
@@ -28,6 +30,7 @@ from tests.crash.harness import (
     fetch_operations,
     fetch_run,
     flush_redis,
+    prepare_agent_run,
     prepare_run,
     resolve_app_test_db_url,
     resolve_payments_test_db_url,
@@ -342,6 +345,66 @@ def test_stale_worker_stopped_after_response_writes_nothing_after_sigcont(
         assert after_cont.fencing_token == token_a + 1
         assert after_cont.fencing_token > token_a
         assert_run_invariants(app_engine, payments_engine, prepared)
+    finally:
+        if worker_b is not None:
+            worker_b.stop()
+        worker_a.stop()
+
+
+@pytest.mark.parametrize("crash_point", AGENT_CRASH_POINTS)
+def test_agent_run_recovers_from_sigkill_at_crash_point(
+    crash_point: str,
+    app_engine: Engine,
+    app_db_url: str,
+    payments_engine: Engine,
+    payments_server: PaymentsServer,
+    redis_url: str,
+) -> None:
+    prepared = prepare_agent_run(app_engine, amount_cents=2000, price_cents=2000)
+    assert fetch_actions(app_engine, prepared.run_id) == []
+
+    worker_a = start_worker(
+        name=f"worker-a-agent-{crash_point}",
+        app_db_url=app_db_url,
+        payments_url=payments_server.base_url,
+        redis_url=redis_url,
+        crash_point=crash_point,
+        crash_mode="kill",
+        wait_for_health=True,
+    )
+    worker_b = None
+    try:
+        enqueue(redis_url, prepared.run_id)
+        wait_for_sigkill(worker_a)
+        token_after_a = int(fetch_run(app_engine, prepared.run_id).fencing_token)
+        # No pre-saved actions, so setup takes no lease and worker A gets token 1.
+        assert token_after_a == 1
+
+        if crash_point == "after_llm":
+            assert fetch_actions(app_engine, prepared.run_id) == []
+        elif crash_point == "after_plan_saved":
+            assert [a.type for a in fetch_actions(app_engine, prepared.run_id)] == [
+                "refund",
+                "email",
+            ]
+            assert fetch_operations(payments_engine) == []
+
+        worker_b = start_worker(
+            name=f"worker-b-agent-{crash_point}",
+            app_db_url=app_db_url,
+            payments_url=payments_server.base_url,
+            redis_url=redis_url,
+            crash_point=None,
+            wait_for_health=False,
+        )
+        completed_run = wait_for_run_status(
+            app_engine,
+            prepared.run_id,
+            "completed",
+            watch_workers=(worker_b,),
+        )
+        assert int(completed_run.fencing_token) == token_after_a + 1
+        assert_agent_refund_invariants(app_engine, payments_engine, prepared, amount_cents=2000)
     finally:
         if worker_b is not None:
             worker_b.stop()

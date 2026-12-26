@@ -3,8 +3,9 @@ import contextlib
 import logging
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -39,6 +40,14 @@ EMAIL_REQUIRED_ACTION: dict[str, str] = {
 
 RUNNABLE_ACTION_STATUSES = frozenset({"proposed", "approved", "executing", "unknown"})
 FAILED_HTTP_STATUSES = frozenset({400, 404, 422})
+
+
+@dataclass(frozen=True)
+class PlannerResult:
+    status: Literal["ready", "no_action", "failed", "retry"]
+
+
+Planner = Callable[[Engine, Lease], PlannerResult]
 
 
 @dataclass(frozen=True)
@@ -125,6 +134,22 @@ def _load_run_actions(engine: Engine, run_id: UUID) -> list[ActionRecord]:
             {"run_id": run_id},
         ).all()
     return [_row_to_action(row) for row in rows]
+
+
+def _has_run_event(engine: Engine, run_id: UUID, event_type: str) -> bool:
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                """
+                SELECT 1
+                FROM run_events
+                WHERE run_id = :run_id AND type = :type
+                LIMIT 1
+                """
+            ),
+            {"run_id": run_id, "type": event_type},
+        ).fetchone()
+    return row is not None
 
 
 def _safe_response_body(response: httpx.Response) -> Any:
@@ -238,6 +263,7 @@ async def process_run(
     http_timeout_s: float | None = None,
     renew_interval_s: float | None = None,
     http_client: httpx.AsyncClient | None = None,
+    planner: Planner | None = None,
 ) -> RunProcessResult:
     """Acquire a run lease, execute saved actions safely, and release the run."""
     base_url = (payments_url if payments_url is not None else get_payments_url()).rstrip("/")
@@ -266,11 +292,47 @@ async def process_run(
 
         client = http_client if http_client is not None else httpx.AsyncClient()
         try:
+            if planner is not None:
+                plan_result = await asyncio.to_thread(planner, db_engine, lease)
+                if stale_event.is_set():
+                    return RunProcessResult(acquired=True, stale_lease=True)
+                if plan_result.status == "retry":
+                    await _stop_renewer(stop_event, renew_task)
+                    if stale_event.is_set():
+                        return RunProcessResult(acquired=True, stale_lease=True)
+                    crashpoints.hit("before_release")
+                    await asyncio.to_thread(release, db_engine, lease, "queued")
+                    return RunProcessResult(acquired=True, status="queued", should_retry=True)
+                if plan_result.status == "failed":
+                    await _stop_renewer(stop_event, renew_task)
+                    if stale_event.is_set():
+                        return RunProcessResult(acquired=True, stale_lease=True)
+                    crashpoints.hit("before_release")
+                    await asyncio.to_thread(release, db_engine, lease, "failed")
+                    return RunProcessResult(acquired=True, status="failed")
+                if plan_result.status == "no_action":
+                    await _stop_renewer(stop_event, renew_task)
+                    if stale_event.is_set():
+                        return RunProcessResult(acquired=True, stale_lease=True)
+                    crashpoints.hit("before_release")
+                    await asyncio.to_thread(release, db_engine, lease, "completed")
+                    return RunProcessResult(acquired=True, status="completed")
+
             actions = await asyncio.to_thread(_load_run_actions, db_engine, lease.run_id)
+            plan_rejected = await asyncio.to_thread(
+                _has_run_event, db_engine, lease.run_id, "plan.rejected"
+            )
             if stale_event.is_set():
                 return RunProcessResult(acquired=True, stale_lease=True)
 
             if not actions:
+                if plan_rejected:
+                    await _stop_renewer(stop_event, renew_task)
+                    if stale_event.is_set():
+                        return RunProcessResult(acquired=True, stale_lease=True)
+                    crashpoints.hit("before_release")
+                    await asyncio.to_thread(release, db_engine, lease, "rejected")
+                    return RunProcessResult(acquired=True, status="rejected")
                 await asyncio.to_thread(
                     record_run_event,
                     db_engine,
@@ -385,7 +447,7 @@ async def process_run(
             elif "awaiting_approval" in final_statuses:
                 target_status = "waiting_approval"
             elif final_statuses == {"succeeded"}:
-                target_status = "completed"
+                target_status = "rejected" if plan_rejected else "completed"
             else:
                 if stale_event.is_set():
                     return RunProcessResult(acquired=True, stale_lease=True)

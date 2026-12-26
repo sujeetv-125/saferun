@@ -10,6 +10,7 @@ from arq.connections import ArqRedis, RedisSettings
 from arq.jobs import Job
 from arq.worker import Retry, func
 
+from saferun.agent import plan_run
 from saferun.db import make_engine
 from saferun.executor import DEFAULT_LEASE_TTL_SECONDS, _parse_positive_float, process_run
 
@@ -117,6 +118,7 @@ async def process_run_job(ctx: dict[str, Any], run_id_str: str) -> None:
         lease_ttl_s=ctx.get("lease_ttl_s"),
         http_timeout_s=ctx.get("http_timeout_s"),
         renew_interval_s=ctx.get("renew_interval_s"),
+        planner=ctx.get("planner", plan_run),
     )
     if result.should_retry:
         raise Retry(defer=retry_delay_seconds(attempt))

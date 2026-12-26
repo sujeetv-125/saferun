@@ -67,6 +67,11 @@ REPLACEMENT_EMAIL_CRASH_POINTS: tuple[str, ...] = (
     "before_release",
 )
 
+AGENT_CRASH_POINTS: tuple[str, ...] = (
+    "after_llm",
+    "after_plan_saved",
+)
+
 Scenario = Literal["refund_email", "replacement_email"]
 
 
@@ -211,6 +216,9 @@ def truncate_app_tables(engine: Engine) -> None:
             text(
                 """
                 TRUNCATE TABLE
+                    checkpoint_writes,
+                    checkpoint_blobs,
+                    checkpoints,
                     run_events,
                     approvals,
                     actions,
@@ -609,6 +617,67 @@ def prepare_run(
     )
 
 
+def prepare_agent_run(
+    app_engine: Engine,
+    *,
+    amount_cents: int = 2000,
+    price_cents: int = 2000,
+) -> PreparedRun:
+    """Create a queued agent run with NO pre-saved actions."""
+    cid = uuid.uuid4()
+    oid = uuid.uuid4()
+    tid = uuid.uuid4()
+    rid = uuid.uuid4()
+    dollars = amount_cents // 100
+    cents = amount_cents % 100
+    with app_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO customers (id, email, name) VALUES (:id, :email, 'Agent Crash User')"
+            ),
+            {"id": cid, "email": f"{cid}@example.com"},
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO orders (
+                    id, customer_id, product_name, price_cents, status, delivered_at
+                )
+                VALUES (:id, :cid, 'Crash Gadget', :price, 'delivered',
+                        clock_timestamp() - interval '2 days')
+                """
+            ),
+            {"id": oid, "cid": cid, "price": price_cents},
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO tickets (id, customer_id, subject, body, order_ref)
+                VALUES (:id, :cid, 'Refund request', :body, :order_ref)
+                """
+            ),
+            {
+                "id": tid,
+                "cid": cid,
+                "body": f"Item arrived broken. Please refund ${dollars}.{cents:02d}.",
+                "order_ref": str(oid),
+            },
+        )
+        conn.execute(
+            text("INSERT INTO runs (id, ticket_id, status) VALUES (:id, :tid, 'queued')"),
+            {"id": rid, "tid": tid},
+        )
+
+    return PreparedRun(
+        customer_id=cid,
+        order_id=oid,
+        ticket_id=tid,
+        run_id=rid,
+        scenario="refund_email",
+        actions=(),
+    )
+
+
 def enqueue(redis_url: str, run_id: uuid.UUID) -> None:
     async def _enqueue() -> None:
         pool = await create_pool(get_redis_settings(redis_url))
@@ -820,3 +889,47 @@ def assert_run_invariants(
         else:
             raise AssertionError(f"Unexpected action type: {saved.type!r}")
         assert op.response == actual.result
+
+
+def assert_agent_refund_invariants(
+    app_engine: Engine,
+    payments_engine: Engine,
+    prepared: PreparedRun,
+    *,
+    amount_cents: int,
+) -> None:
+    """Verify post-recovery invariants for an agent refund+email run (no pre-saved actions)."""
+    run_row = fetch_run(app_engine, prepared.run_id)
+    assert run_row.status == "completed", f"expected completed, got {run_row.status!r}"
+    assert run_row.lease_owner is None
+    assert run_row.lease_expires_at is None
+
+    events = fetch_events(app_engine, prepared.run_id)
+    plan_events = [e for e in events if e.type in ("plan.saved", "plan.rejected", "plan.no_action")]
+    assert len(plan_events) == 1, f"expected exactly 1 plan event, got {plan_events}"
+    assert plan_events[0].type == "plan.saved"
+
+    actions = fetch_actions(app_engine, prepared.run_id)
+    assert [a.type for a in actions] == ["refund", "email"]
+    refund_action, email_action = actions
+    assert refund_action.status == "succeeded"
+    assert refund_action.order_id == prepared.order_id
+    assert refund_action.amount_cents == amount_cents
+    assert refund_action.idempotency_key == f"{prepared.run_id}:refund"
+    assert email_action.status == "succeeded"
+    assert email_action.order_id == prepared.order_id
+    assert email_action.args["template"] == "refund_issued"
+    assert email_action.args["to"] == f"{prepared.customer_id}@example.com"
+    assert email_action.idempotency_key == f"{prepared.run_id}:email"
+
+    ops = fetch_operations(payments_engine)
+    assert len(ops) == 2, f"expected 2 operations, got {ops}"
+    ops_by_key = {op.idempotency_key: op for op in ops}
+    assert ops_by_key[refund_action.idempotency_key].amount_cents == amount_cents
+    assert ops_by_key[refund_action.idempotency_key].order_id == prepared.order_id
+    assert ops_by_key[refund_action.idempotency_key].response == refund_action.result
+    assert ops_by_key[email_action.idempotency_key].template == "refund_issued"
+    assert (
+        ops_by_key[email_action.idempotency_key].recipient == f"{prepared.customer_id}@example.com"
+    )
+    assert ops_by_key[email_action.idempotency_key].response == email_action.result
