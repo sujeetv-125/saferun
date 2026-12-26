@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-4 (part 2): Action executor, ARQ worker, and devtools (complete; reconciler pending in 4C)
+4C: Reconciler for stuck runs (complete; Step 4 complete)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -103,9 +103,15 @@
   - Added real-infrastructure tests in `tests/test_executor_worker.py` (PostgreSQL `saferun_test` + `payments_test`, Redis DB 15, real `uvicorn` payments subprocess, real ARQ worker subprocess): outcome mappings, `error_after_commit` and `delay_after_commit` timeout retries with single payment row and same key, unchanged args after order/customer mutation, email gating, two concurrent workers making one payment call, streaming call longer than TTL keeping lease via renewal with zero `idle in transaction` connections, worker losing lease during call writing nothing, `Retry(defer=5)` check, and full E2E through real ARQ worker + Redis + `devtools` + `--check` + `keep_result=0` requeue check
   - Break test: temporarily mapped `5xx` to `"failed"` in `src/saferun/executor.py`; failed 7 tests (`test_outcome_mapping_all_status_codes[500-...]`, `[502-...]`, `[503-...]`, `test_error_after_commit_retry_succeeds_with_single_payment_row`, `test_retry_never_changes_args_even_if_order_and_customer_changed`, `test_email_not_sent_when_refund_failed_or_unknown_or_absent`, `test_worker_job_raises_retry_with_expected_delay_on_error_after_commit`; `7 failed, 20 passed in 11.36s`); restored
   - Verified `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -v` (`214 passed, 1 warning in 20.25s`), and `bash scripts/verify_step1.sh` (`saferun-worker-1` healthy, worker health check passed, all checks passed)
+- Step 4C (reconciler for stuck runs; no AI):
+  - Created `src/saferun/reconciler.py` (`ReconcileResult`, `get_reconcile_config`, `find_stuck_runs`, `reconcile_once`, `reconcile_loop`) with read-only PostgreSQL selection using `clock_timestamp()`, `ORDER BY updated_at ASC, id ASC`, and `LIMIT :batch_limit` (`DEFAULT_RECONCILE_BATCH_LIMIT = 100`), matching `(status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= clock_timestamp())` or `(status = 'queued' AND updated_at <= clock_timestamp() - make_interval(secs => :stale_seconds))` (`RECONCILE_STALE_SECONDS`, default `60.0`), never touching `waiting_approval`/`completed`/`failed`/`rejected` and never modifying `runs` or `actions`, enqueueing with `saferun.worker.enqueue_run` (same `run:{run_id}` job id)
+  - Updated `src/saferun/worker.py`: `startup` starts `reconcile_loop` as an `asyncio.Task` using `ctx["engine"]` and `ctx["redis"]` (runs once immediately, then every `RECONCILE_INTERVAL_SECONDS`, default `15.0`, logging errors and continuing); `shutdown` cancels and awaits it before disposing the engine
+  - Updated `compose.yaml`: added `restart: unless-stopped` on the `worker` service
+  - Added real PostgreSQL + Redis + payments + ARQ tests in `tests/test_reconciler.py` (9 tests): config defaults/validation, selection/exclusion around both time limits + oldest-first + batch limit + read-only DB snapshot, `FLUSHDB` recovery via real ARQ worker subprocess with 1 payment row, existing job non-duplication, two concurrent reconcilers + two workers causing 1 payment call, expired running run with `executing` action finished with the same idempotency key and 1 payment row, run that exhausted ARQ `max_tries` picked up again after becoming stale, loop surviving an enqueue error and succeeding next pass, and worker `startup`/`shutdown` lifecycle
+  - Break test: temporarily removed the expired-lease branch from `find_stuck_runs` in `src/saferun/reconciler.py`; failed 2 tests (`tests/test_reconciler.py::test_selection_states_time_limits_ordering_batch_limit_and_read_only`, `tests/test_reconciler.py::test_expired_running_run_with_executing_action_finishes_with_same_key`; `2 failed, 7 passed, 3 warnings in 3.52s`); restored
+  - Verified `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`30 files already formatted`), `uv run pytest -v` (`223 passed, 5 warnings in 23.14s`), `bash scripts/verify_step1.sh` (`saferun-worker-1` healthy, worker health check passed, all checks passed), and `git status --short`
 
 ## Open items
-- Open for Step 4C: reconciler (S8) to requeue stuck runs if Redis loses a job, and handling runs left `queued` after ARQ exhausts `max_tries = 10` (attempt 10 raises `Retry`, attempt 11 marks the ARQ job failed and removes it from Redis while the DB run remains `queued`).
 - S7 checkpoint fencing (fencing LangGraph checkpoint writes) is still open for Step 6.
 - Policy lives in `src/saferun/policy.py` and Step 6 must use `save_action` (in `src/saferun/ledger.py`) rather than duplicating policy logic or writing to `actions` directly.
 - Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is now enforced in `save_action` (`src/saferun/ledger.py`) under a `customers` row `FOR NO KEY UPDATE` lock; Step 6 must route proposals through `save_action`.
@@ -146,3 +152,5 @@
 - Step 1A had already been committed as `61ca607` (`chore: skelton`) before Part 1 verification ran, so Part 1d had no uncommitted changes to commit as `"chore: project skeleton, spec, and health endpoints"`.
 - In this environment, Docker commands, host loopback Postgres access from pytest, and `.git` writes / network commands require running outside the sandbox.
 - Ruff classifies `from alembic import command` as first-party because of the local `alembic/` directory (benign import-sorting quirk).
+- Known limit: a run that always fails (keeps returning to `queued` with `unknown` outcomes) is requeued indefinitely by the reconciler after each `RECONCILE_STALE_SECONDS` window (no dead-letter queue or max-requeue cap yet).
+- In `tests/test_reconciler.py`, `arq.worker.Worker.close()` emits a `DeprecationWarning` calling `self.pool.close(close_connection_pool=True)` on `redis-py` 5.3.1 (4 extra warnings alongside the existing `StarletteDeprecationWarning`).

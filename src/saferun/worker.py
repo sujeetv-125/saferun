@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 import socket
 from typing import Any
@@ -51,9 +52,19 @@ async def startup(ctx: dict[str, Any]) -> None:
     if "engine" not in ctx:
         ctx["engine"] = await asyncio.to_thread(make_engine)
         ctx["_owns_engine"] = True
+    redis: ArqRedis | None = ctx.get("redis")
+    if redis is not None:
+        from saferun.reconciler import reconcile_loop
+
+        ctx["reconciler_task"] = asyncio.create_task(reconcile_loop(ctx["engine"], redis))
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
+    task: asyncio.Task[None] | None = ctx.pop("reconciler_task", None)
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
     engine = ctx.get("engine")
     if engine is not None and ctx.get("_owns_engine"):
         await asyncio.to_thread(engine.dispose)
