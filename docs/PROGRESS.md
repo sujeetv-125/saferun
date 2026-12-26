@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-1B: Docker Compose stack (complete)
+2: App database schema, migrations, and seed data (complete)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -21,12 +21,12 @@
     - Started `api` (8000) and `payments` (8001) with `uvicorn`, curled `/health` on both (HTTP 200 and exact JSON), stopped both processes
     - Break test: changed `"ok"` to `"broken"` in `src/payments/main.py`, confirmed `uv run pytest -v` had `1 failed, 1 passed`; restored `"ok"` and confirmed `2 passed`
     - Created temporary `.env` with `FAKE_SECRET=123`, confirmed `git check-ignore -v .env` matched `.gitignore:1:.env` and `git status --short` omitted it, deleted `.env`
-- Step 1B (Docker Compose stack):
+- Step 1B (`cab0216 chore: add docker compose stack and verification script`):
   - Created `Dockerfile` (`python:3.12-slim` base, `uv` pinned to `0.13.14` from `ghcr.io/astral-sh/uv:0.13.14`, installs with `uv sync --frozen --no-dev`, runs as non-root user `app`, `uid=999`)
   - Created `.dockerignore` excluding `.env`, `.env.*`, `.git`, `.gitignore`, `.venv`, and caches
   - Created `compose.yaml` with `postgres`, `payments-db`, `redis`, `api`, and `payments`:
     - `postgres` and `payments-db` use separate containers and named volumes (`saferun_postgres_data` and `saferun_payments_db_data`) mounted at `/var/lib/postgresql` (PostgreSQL 18 `PGDATA` is `/var/lib/postgresql/18/docker`)
-    - `api` and `payments` share the single built image `saferun-app:local` (`sha256:45e4a241c2883015d13748f14ea97c3cf061930bd037d9e392607002805778b0`)
+    - `api` and `payments` share the single built image `saferun-app:local`
     - All five services have healthchecks; `api` depends on healthy `postgres` and `redis`; `payments` depends on healthy `payments-db`
     - All published ports bound to `127.0.0.1` (`5432`, `5433`, `6379`, `8000`, `8001`)
     - `POSTGRES_PASSWORD` and `PAYMENTS_DB_PASSWORD` required via `${VAR:?message}` from `.env`; `DEMO_MODE` defaults to `false`
@@ -34,11 +34,39 @@
   - Created executable `scripts/verify_step1.sh` (`bash`, `set -euo pipefail`) supporting default mode (`docker compose up -d --build --wait` + checks) and `--check-only` mode
   - Updated `README.md` with `.env` setup and script usage instructions
   - Verification passed: `bash scripts/verify_step1.sh`, `docker compose ps` (all 5 healthy), Redis stop/`--check-only` break test (exit code `1`) and recovery via `docker compose up -d --wait redis` + `--check-only` (exit code `0`), empty env-file interpolation check (exit code `1`), `uv run pytest -v` (2 passed, 1 warning), `uv run ruff check .`, `uv run ruff format --check .`, `git status --short` (`.env` absent)
+- Step 1C (`17b2d59 ci: add lint, test and compose checks`):
+  - Created `.github/workflows/ci.yml` with `push` and `pull_request` triggers and `permissions: contents: read`
+  - Pinned actions by commit SHA verified via `git ls-remote` against official repos:
+    - `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1` (`v7.0.1`)
+    - `actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0` (`v7.1.0`)
+    - `astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951` (`v10.4.2`)
+  - Jobs `test` (Python 3.12, uv 0.13.14, `uv sync --frozen`, `ruff check`, `ruff format --check`, `pytest -v`) and `compose` (generates `.env` with random hex passwords from `.env.example` without printing them, runs `bash scripts/verify_step1.sh`, dumps `docker compose ps --all` and logs on failure)
+  - Pushed to `origin/master` and confirmed both jobs succeeded in run `51958981893` (https://github.com/sujeetv-125/saferun/actions/runs/51958981893)
+- Step 2 (app database schema, migrations, and seed data):
+  - Added dependencies with `uv add alembic sqlalchemy 'psycopg[binary]'`:
+    - `alembic`: `1.20.1`
+    - `sqlalchemy`: `2.1.10`
+    - `psycopg`: `3.3.11`
+    - `psycopg-binary`: `3.3.11`
+  - Created `src/saferun/db.py` (`get_database_url()`, `make_engine()`) reading `DATABASE_URL` from the environment
+  - Created `alembic.ini` (empty `sqlalchemy.url`), `alembic/env.py` (reads `DATABASE_URL` via `saferun.db.get_database_url()`, `target_metadata = None`, no ORM models / no autogenerate), `alembic/script.py.mako`, and hand-written SQL migration `alembic/versions/0001_initial_schema.py` (`revision = "0001"`, `down_revision = None`)
+  - Created all 7 app tables with explicit names for every PK, FK, UNIQUE, CHECK, partial unique index, trigger function, and trigger:
+    - `customers`, `orders`, `tickets` (`order_ref` untrusted text with no FK), `runs` (`uq_runs_active_ticket`), `actions` (`fk_actions_order_customer_price`, refund/replacement/auto-limit checks, `uq_actions_idempotency_key`, `uq_actions_id_args_hash`, `uq_actions_one_per_order`, `trg_actions_immutable`, `trg_actions_final_status`), `approvals` (`uq_approvals_action_id`, `fk_approvals_action_args_hash`, `ck_approvals_decision`), `run_events` (`id bigint GENERATED ALWAYS AS IDENTITY`)
+  - Created `src/saferun/seed.py` (`python -m saferun.seed`) inserting synthetic `@example.com` data with fixed UUIDs and `ON CONFLICT (id) DO NOTHING`, relative delivery dates, no runs/actions, covering all 8 required ticket cases (2000, 5000, 5001, delivered 45 days ago, not yet delivered, cross-customer `order_ref`, four eligible 4000 orders for Dave, and a prompt-injection ticket body requesting a 100000 refund)
+  - Updated `Dockerfile` to copy `alembic.ini` and `alembic/` into the image
+  - Updated `compose.yaml`: switched `api` `DATABASE_URL` scheme to `postgresql+psycopg://`, added one-shot `migrate` service (`alembic upgrade head`, `restart: "no"`), and gated `api` on `migrate: condition: service_completed_successfully`
+  - Added real PostgreSQL tests in `tests/test_db.py` targeting separate `saferun_test` DB rebuilt from migrations (fails rather than skips if unreachable; uses SQLAlchemy `URL` objects so tracebacks redact passwords), covering every named constraint/index/trigger, valid/blocked cases, two concurrent refunds on one order, `upgrade` -> `downgrade base` -> `upgrade head`, and idempotent seeding
+  - Break test: temporarily removed `uq_actions_one_per_order` from `0001_initial_schema.py` and confirmed `uv run pytest -v` failed 4 tests (`test_uq_actions_one_per_order_blocks_refund_then_replacement`, `test_uq_actions_one_per_order_blocks_second_refund_while_unknown`, `test_concurrent_refunds_on_one_order_only_one_commits`, `test_upgrade_downgrade_base_upgrade_again`; 4 failed, 78 passed); restored the index and confirmed `82 passed`
+  - Updated `.github/workflows/ci.yml` (`test` job runs a `postgres:18` service with `POSTGRES_DB=saferun_test` and `TEST_DATABASE_URL`) and `README.md` (test, lint, migration, and seed commands)
+
+## Open items
+- Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is intentionally NOT enforced in Step 2. Must be enforced in Steps 4 and 6 (including concurrency protection).
+- Payments database schema and migrations come in Step 3 (`payments-db` was not modified in Step 2).
 
 ## Image tags
 - App base image: `python:3.12-slim`
 - `uv` binary stage: `ghcr.io/astral-sh/uv:0.13.14` (matches local `uv --version`: `0.13.14`)
-- App image (shared by `api` and `payments`): `saferun-app:local`
+- App image (shared by `migrate`, `api`, and `payments`): `saferun-app:local`
 - `postgres` and `payments-db`: `postgres:18` (resolved to PostgreSQL `18.7 (Debian 18.7-1.pgdg13+5)`, `PGDATA=/var/lib/postgresql/18/docker`, volume target `/var/lib/postgresql`)
 - `redis`: `redis:8` (resolved to Redis server `8.12.2`)
 
@@ -48,16 +76,22 @@
 - Mounted PostgreSQL volumes at `/var/lib/postgresql` per the official `postgres:18` image documentation (changed from `/var/lib/postgresql/data` in PostgreSQL 17 and earlier).
 - Used Python stdlib `urllib.request` for `api` and `payments` container healthchecks because `python:3.12-slim` does not include `curl`.
 - Kept Redis without `requirepass` for Step 1B; it is bound only to `127.0.0.1:6379` on the host and used for ephemeral job delivery (no persistent volume).
+- Used `psycopg[binary]` (`3.3.11`) so `python:3.12-slim` needs no build toolchain or `libpq-dev`.
+- Read `DATABASE_URL` directly inside `alembic/env.py` via `create_engine(..., poolclass=pool.NullPool)` instead of writing it into `alembic.ini` (avoids storing credentials in config files and avoids `configparser` `%`-escaping pitfalls).
+- Used `postgresql+psycopg://` explicitly in `compose.yaml` (for `migrate` and `api`) and CI. (SQLAlchemy 2.1 also defaults bare `postgresql://` to `psycopg`.)
+- Protected `actions.id` in `trg_actions_immutable` in addition to the 10 listed immutable columns (`run_id`, `type`, `customer_id`, `order_id`, `order_price_cents`, `amount_cents`, `args`, `args_hash`, `idempotency_key`, `is_auto`) and `DELETE`.
 
 ## Unverified points
-- Actual data persistence across `docker compose down` / `up` with tables/rows has not been tested yet (only mount targets and `PGDATA` were inspected).
-- `api` and `payments` do not yet read `DATABASE_URL`, `REDIS_URL`, or `DEMO_MODE`, and have not yet connected to Postgres or Redis from Python.
-- URL-encoding of special characters in DB passwords inside `DATABASE_URL` was not tested (local `.env` uses hex passwords).
-- Compatibility of upcoming libraries (`arq`, Postgres driver, `langgraph-checkpoint-postgres`) with PostgreSQL `18.7` and Redis `8.12.2` is not yet verified.
+- `api` and `payments` web handlers do not yet read `DATABASE_URL`, `REDIS_URL`, or `DEMO_MODE` (`migrate` and `seed` do read `DATABASE_URL`).
+- URL-encoding of special characters in DB passwords inside `DATABASE_URL` was not tested (local `.env` uses hex passwords; CI `test` job uses `postgres`).
+- Compatibility of upcoming libraries (`arq`, `langgraph-checkpoint-postgres`) with PostgreSQL `18.7` and Redis `8.12.2` is not yet verified.
 - `postgres:18` `pg_upgrade --link` behavior was not tested.
 - Did not inspect built image layers/contents to prove `.env` was excluded from the build context beyond verifying `.dockerignore` patterns.
+- `uq_orders_id_customer_price` and `uq_actions_id_args_hash` cannot be directly violated via duplicate rows without hitting `pk_orders` / `pk_actions` first; their definitions are asserted via `pg_constraint`, and enforcement is exercised through `fk_actions_order_customer_price` and `fk_approvals_action_args_hash`.
+- Full `docker compose down` / `up` persistence with seeded rows has not been tested explicitly (though `saferun-postgres-1` retained revision `0001` across the second `up -d --build --wait`).
 
 ## Known issues / problems
 - `uv run pytest -v` emits a `StarletteDeprecationWarning` from `fastapi/testclient.py:1`: `Using \`httpx\` with \`starlette.testclient\` is deprecated; install \`httpx2\` instead.`
 - Step 1A had already been committed as `61ca607` (`chore: skelton`) before Part 1 verification ran, so Part 1d had no uncommitted changes to commit as `"chore: project skeleton, spec, and health endpoints"`.
-- In this environment, Docker commands require running outside the sandbox (the sandbox does not expose `/var/run/docker.sock`); `bash scripts/verify_step1.sh` failed inside the sandbox with `dial unix /var/run/docker.sock: connect: no such file or directory` and succeeded once run with Docker socket access.
+- In this environment, Docker commands, host loopback Postgres access from pytest, and `.git` writes / network commands require running outside the sandbox.
+- Ruff classifies `from alembic import command` as first-party because of the local `alembic/` directory (benign import-sorting quirk).

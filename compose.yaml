@@ -44,13 +44,24 @@ services:
       retries: 10
       start_period: 5s
 
+  migrate:
+    image: saferun-app:local
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-saferun}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-saferun}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     image: saferun-app:local
     build: .
     command: ["uvicorn", "saferun.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       DEMO_MODE: ${DEMO_MODE:-false}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-saferun}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-saferun}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-saferun}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-saferun}
       REDIS_URL: redis://redis:6379/0
     ports:
       - "127.0.0.1:8000:8000"
@@ -59,6 +70,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test:
         [

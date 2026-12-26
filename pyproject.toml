@@ -3,7 +3,10 @@ name = "saferun"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "alembic>=1.20.1",
     "fastapi>=0.168.5",
+    "psycopg[binary]>=3.3.11",
+    "sqlalchemy>=2.1.10",
     "uvicorn>=0.58.0",
 ]
 
