@@ -267,6 +267,7 @@ def _insert_action(
     idempotency_key: str | None = None,
     is_auto: bool = True,
     status: str = "proposed",
+    result: str | None = None,
 ) -> uuid.UUID:
     aid = action_id or uuid.uuid4()
     key = idempotency_key if idempotency_key is not None else f"key-{aid}"
@@ -275,11 +276,12 @@ def _insert_action(
             """
             INSERT INTO actions (
                 id, run_id, type, customer_id, order_id, order_price_cents, amount_cents,
-                args, args_hash, idempotency_key, is_auto, status
+                args, args_hash, idempotency_key, is_auto, status, result
             )
             VALUES (
                 :id, :run_id, :type, :customer_id, :order_id, :order_price_cents, :amount_cents,
-                CAST(:args AS jsonb), :args_hash, :idempotency_key, :is_auto, :status
+                CAST(:args AS jsonb), :args_hash, :idempotency_key, :is_auto, :status,
+                CAST(:result AS jsonb)
             )
             """
         ),
@@ -296,6 +298,7 @@ def _insert_action(
             "idempotency_key": key,
             "is_auto": is_auto,
             "status": status,
+            "result": result,
         },
     )
     return aid
@@ -1004,6 +1007,114 @@ def test_action_status_and_result_update_allowed(conn: Connection) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "next_status",
+    [
+        "proposed",
+        "awaiting_approval",
+        "approved",
+        "executing",
+        "rejected",
+        "failed",
+        "unknown",
+    ],
+)
+def test_trg_actions_final_status_succeeded_cannot_leave(
+    conn: Connection,
+    next_status: str,
+) -> None:
+    cid, oid, _, rid = _make_base_graph(conn)
+    aid = _insert_action(
+        conn,
+        run_id=rid,
+        customer_id=cid,
+        order_id=oid,
+        status="succeeded",
+        result='{"refund_id": "rf_1"}',
+    )
+    _assert_trigger_error(
+        conn,
+        "trg_actions_final_status",
+        lambda: conn.execute(
+            text("UPDATE actions SET status = :status WHERE id = :id"),
+            {"id": aid, "status": next_status},
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("initial_result", "new_result"),
+    [
+        ('{"refund_id": "rf_1"}', '{"refund_id": "rf_2"}'),
+        ('{"refund_id": "rf_1"}', None),
+        (None, '{"refund_id": "rf_1"}'),
+    ],
+)
+def test_trg_actions_final_status_succeeded_result_immutable(
+    conn: Connection,
+    initial_result: str | None,
+    new_result: str | None,
+) -> None:
+    cid, oid, _, rid = _make_base_graph(conn)
+    aid = _insert_action(
+        conn,
+        run_id=rid,
+        customer_id=cid,
+        order_id=oid,
+        status="succeeded",
+        result=initial_result,
+    )
+    _assert_trigger_error(
+        conn,
+        "trg_actions_final_status",
+        lambda: conn.execute(
+            text("UPDATE actions SET result = CAST(:result AS jsonb) WHERE id = :id"),
+            {"id": aid, "result": new_result},
+        ),
+    )
+
+
+def test_succeeded_refund_still_blocks_second_refund_after_status_change_attempt(
+    conn: Connection,
+) -> None:
+    cid, oid, _, rid = _make_base_graph(conn)
+    aid = _insert_action(
+        conn,
+        run_id=rid,
+        customer_id=cid,
+        order_id=oid,
+        status="succeeded",
+        result='{"refund_id": "rf_1"}',
+    )
+    _assert_trigger_error(
+        conn,
+        "trg_actions_final_status",
+        lambda: conn.execute(
+            text("UPDATE actions SET status = 'failed' WHERE id = :id"),
+            {"id": aid},
+        ),
+    )
+    _assert_constraint_violation(
+        conn,
+        "uq_actions_one_per_order",
+        psycopg.errors.UniqueViolation,
+        lambda: _insert_action(
+            conn,
+            run_id=rid,
+            customer_id=cid,
+            action_type="refund",
+            order_id=oid,
+            status="proposed",
+        ),
+    )
+    row = conn.execute(
+        text("SELECT status, result FROM actions WHERE id = :id"),
+        {"id": aid},
+    ).one()
+    assert row.status == "succeeded"
+    assert row.result == {"refund_id": "rf_1"}
+
+
 # --- valid cases ---
 
 
@@ -1126,6 +1237,39 @@ def test_ck_approvals_decision(conn: Connection) -> None:
     )
 
 
+def test_trg_approvals_immutable_rejects_update(conn: Connection) -> None:
+    cid, oid, _, rid = _make_base_graph(conn)
+    aid = _insert_action(conn, run_id=rid, customer_id=cid, order_id=oid, args_hash="h1")
+    apid = _insert_approval(conn, action_id=aid, args_hash="h1", decision="approved")
+    _assert_trigger_error(
+        conn,
+        "trg_approvals_immutable",
+        lambda: conn.execute(
+            text("UPDATE approvals SET decision = 'rejected' WHERE id = :id"),
+            {"id": apid},
+        ),
+    )
+    _assert_trigger_error(
+        conn,
+        "trg_approvals_immutable",
+        lambda: conn.execute(
+            text("UPDATE approvals SET decided_by = 'other@example.com' WHERE id = :id"),
+            {"id": apid},
+        ),
+    )
+
+
+def test_trg_approvals_immutable_rejects_delete(conn: Connection) -> None:
+    cid, oid, _, rid = _make_base_graph(conn)
+    aid = _insert_action(conn, run_id=rid, customer_id=cid, order_id=oid, args_hash="h1")
+    apid = _insert_approval(conn, action_id=aid, args_hash="h1", decision="approved")
+    _assert_trigger_error(
+        conn,
+        "trg_approvals_immutable",
+        lambda: conn.execute(text("DELETE FROM approvals WHERE id = :id"), {"id": apid}),
+    )
+
+
 # --- run_events ---
 
 
@@ -1221,6 +1365,59 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     cfg = _alembic_config()
     assert make_url(os.environ["DATABASE_URL"]) == test_db_url
 
+    command.downgrade(cfg, "0001")
+    with engine.connect() as check_conn:
+        tx = check_conn.begin()
+        try:
+            version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert version == "0001"
+            approval_triggers = list(
+                check_conn.execute(
+                    text(
+                        """
+                        SELECT tgname
+                        FROM pg_trigger
+                        WHERE NOT tgisinternal AND tgrelid = 'approvals'::regclass
+                        """
+                    )
+                ).scalars()
+            )
+            assert approval_triggers == []
+            approval_funcs = list(
+                check_conn.execute(
+                    text(
+                        """
+                        SELECT proname
+                        FROM pg_proc p
+                        JOIN pg_namespace n ON n.oid = p.pronamespace
+                        WHERE n.nspname = 'public' AND proname LIKE 'fn_approvals_%'
+                        """
+                    )
+                ).scalars()
+            )
+            assert approval_funcs == []
+
+            cid, oid, _, rid = _make_base_graph(check_conn)
+            aid = _insert_action(
+                check_conn,
+                run_id=rid,
+                customer_id=cid,
+                order_id=oid,
+                status="succeeded",
+            )
+            check_conn.execute(
+                text("UPDATE actions SET status = 'failed' WHERE id = :id"),
+                {"id": aid},
+            )
+            apid = _insert_approval(check_conn, action_id=aid, args_hash="hash-1")
+            check_conn.execute(
+                text("UPDATE approvals SET decision = 'rejected' WHERE id = :id"),
+                {"id": apid},
+            )
+            check_conn.execute(text("DELETE FROM approvals WHERE id = :id"), {"id": apid})
+        finally:
+            tx.rollback()
+
     command.downgrade(cfg, "base")
     with engine.connect() as check_conn:
         tables = check_conn.execute(
@@ -1239,7 +1436,8 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
                 SELECT proname
                 FROM pg_proc p
                 JOIN pg_namespace n ON n.oid = p.pronamespace
-                WHERE n.nspname = 'public' AND proname LIKE 'fn_actions_%'
+                WHERE n.nspname = 'public'
+                  AND (proname LIKE 'fn_actions_%' OR proname LIKE 'fn_approvals_%')
                 """
             )
         ).scalars()
@@ -1247,6 +1445,8 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
 
     command.upgrade(cfg, "head")
     with engine.connect() as check_conn:
+        version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        assert version == "0002"
         tables = set(
             check_conn.execute(
                 text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
@@ -1280,6 +1480,18 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
             ).scalars()
         )
         assert triggers == {"trg_actions_immutable", "trg_actions_final_status"}
+        approval_triggers = set(
+            check_conn.execute(
+                text(
+                    """
+                    SELECT tgname
+                    FROM pg_trigger
+                    WHERE NOT tgisinternal AND tgrelid = 'approvals'::regclass
+                    """
+                )
+            ).scalars()
+        )
+        assert approval_triggers == {"trg_approvals_immutable"}
 
 
 def test_seed_is_idempotent_and_covers_all_cases(engine: Engine) -> None:
