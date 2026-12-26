@@ -889,6 +889,8 @@ def test_uq_actions_one_per_order_blocks_refund_then_replacement(conn: Connectio
 
 def test_uq_actions_one_per_order_blocks_second_refund_while_unknown(conn: Connection) -> None:
     cid, oid, _, rid = _make_base_graph(conn, price_cents=2000)
+    tid2 = _insert_ticket(conn, cid, order_ref=str(oid))
+    rid2 = _insert_run(conn, tid2)
     _insert_action(
         conn,
         run_id=rid,
@@ -903,7 +905,7 @@ def test_uq_actions_one_per_order_blocks_second_refund_while_unknown(conn: Conne
         psycopg.errors.UniqueViolation,
         lambda: _insert_action(
             conn,
-            run_id=rid,
+            run_id=rid2,
             customer_id=cid,
             action_type="refund",
             order_id=oid,
@@ -1078,6 +1080,8 @@ def test_succeeded_refund_still_blocks_second_refund_after_status_change_attempt
     conn: Connection,
 ) -> None:
     cid, oid, _, rid = _make_base_graph(conn)
+    tid2 = _insert_ticket(conn, cid, order_ref=str(oid))
+    rid2 = _insert_run(conn, tid2)
     aid = _insert_action(
         conn,
         run_id=rid,
@@ -1100,7 +1104,7 @@ def test_succeeded_refund_still_blocks_second_refund_after_status_change_attempt
         psycopg.errors.UniqueViolation,
         lambda: _insert_action(
             conn,
-            run_id=rid,
+            run_id=rid2,
             customer_id=cid,
             action_type="refund",
             order_id=oid,
@@ -1148,6 +1152,8 @@ def test_valid_non_auto_refund_5001(conn: Connection) -> None:
 
 def test_valid_new_refund_after_rejected(conn: Connection) -> None:
     cid, oid, _, rid = _make_base_graph(conn, price_cents=2000)
+    tid2 = _insert_ticket(conn, cid, order_ref=str(oid))
+    rid2 = _insert_run(conn, tid2)
     _insert_action(
         conn,
         run_id=rid,
@@ -1158,7 +1164,7 @@ def test_valid_new_refund_after_rejected(conn: Connection) -> None:
     )
     _insert_action(
         conn,
-        run_id=rid,
+        run_id=rid2,
         customer_id=cid,
         action_type="refund",
         order_id=oid,
@@ -1298,13 +1304,15 @@ def test_fk_run_events_run_id(conn: Connection) -> None:
 
 def test_concurrent_refunds_on_one_order_only_one_commits(test_db_url: URL, engine: Engine) -> None:
     with engine.begin() as setup_conn:
-        cid, oid, _, rid = _make_base_graph(setup_conn, price_cents=2000)
+        cid, oid, _, rid1 = _make_base_graph(setup_conn, price_cents=2000)
+        tid2 = _insert_ticket(setup_conn, cid, order_ref=str(oid))
+        rid2 = _insert_run(setup_conn, tid2)
 
     barrier = threading.Barrier(2)
     results: list[tuple[str, str | None]] = []
     results_lock = threading.Lock()
 
-    def worker() -> None:
+    def worker(run_id: uuid.UUID) -> None:
         with engine.connect() as worker_conn:
             tx = worker_conn.begin()
             worker_conn.execute(text("SET LOCAL statement_timeout = '5s'"))
@@ -1312,7 +1320,7 @@ def test_concurrent_refunds_on_one_order_only_one_commits(test_db_url: URL, engi
             try:
                 _insert_action(
                     worker_conn,
-                    run_id=rid,
+                    run_id=run_id,
                     customer_id=cid,
                     action_type="refund",
                     order_id=oid,
@@ -1331,8 +1339,8 @@ def test_concurrent_refunds_on_one_order_only_one_commits(test_db_url: URL, engi
                 results.append(outcome)
 
     try:
-        t1 = threading.Thread(target=worker)
-        t2 = threading.Thread(target=worker)
+        t1 = threading.Thread(target=worker, args=(rid1,))
+        t2 = threading.Thread(target=worker, args=(rid2,))
         t1.start()
         t2.start()
         t1.join(timeout=10)
@@ -1364,6 +1372,48 @@ def test_concurrent_refunds_on_one_order_only_one_commits(test_db_url: URL, engi
 def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) -> None:
     cfg = _alembic_config()
     assert make_url(os.environ["DATABASE_URL"]) == test_db_url
+
+    command.downgrade(cfg, "0002")
+    with engine.connect() as check_conn:
+        tx = check_conn.begin()
+        try:
+            version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert version == "0002"
+            uq_exists = check_conn.execute(
+                text(
+                    """
+                    SELECT 1
+                    FROM pg_constraint
+                    WHERE conname = 'uq_actions_run_id_type'
+                    """
+                )
+            ).scalar()
+            assert uq_exists is None
+            cid, oid, _, rid = _make_base_graph(check_conn)
+            aid_unknown = _insert_action(
+                check_conn,
+                run_id=rid,
+                customer_id=cid,
+                order_id=oid,
+                status="unknown",
+            )
+            check_conn.execute(
+                text("UPDATE actions SET status = 'failed' WHERE id = :id"),
+                {"id": aid_unknown},
+            )
+            aid_exec = _insert_action(
+                check_conn,
+                run_id=rid,
+                customer_id=cid,
+                order_id=oid,
+                status="executing",
+            )
+            check_conn.execute(
+                text("UPDATE actions SET status = 'proposed' WHERE id = :id"),
+                {"id": aid_exec},
+            )
+        finally:
+            tx.rollback()
 
     command.downgrade(cfg, "0001")
     with engine.connect() as check_conn:
@@ -1446,7 +1496,17 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     command.upgrade(cfg, "head")
     with engine.connect() as check_conn:
         version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert version == "0002"
+        assert version == "0003"
+        uq_def = check_conn.execute(
+            text(
+                """
+                SELECT pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conname = 'uq_actions_run_id_type'
+                """
+            )
+        ).scalar_one()
+        assert uq_def == "UNIQUE (run_id, type)"
         tables = set(
             check_conn.execute(
                 text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")

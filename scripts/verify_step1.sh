@@ -168,7 +168,7 @@ check_health "api" "http://127.0.0.1:8000/health" '{"status":"ok","service":"api
 check_health "payments" "http://127.0.0.1:8001/health" '{"status":"ok","service":"payments"}'
 check_postgres "postgres"
 check_postgres "payments-db"
-check_alembic_version "postgres" "0002"
+check_alembic_version "postgres" "0003"
 check_alembic_version "payments-db" "0001"
 check_table_exists "payments-db" "operations"
 check_http_status "payments faults disabled" "POST" "http://127.0.0.1:8001/admin/faults" "404"

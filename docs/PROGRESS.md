@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-3: Mock payment service with idempotency and fault modes (complete)
+4 (part 1): Run leases, fencing, policy, and action ledger (complete; worker and reconciler pending)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -74,11 +74,26 @@
   - Added `tests/test_payments.py` (real PostgreSQL `payments_test`, fails if unreachable): import isolation AST check, all constraints + no uniqueness on `order_id`, `upgrade -> downgrade base -> upgrade head`, all endpoints/replays/conflicts/canonical ordering/validation errors not consuming keys/two keys for one order, 20 concurrent requests with one key, concurrent same key with two different amounts (and ten distinct amounts), all 4 fault modes including `times` exhaustion + replay + non-blocking event loop + zero `idle in transaction` connections, disabled `404`s, and a real `uvicorn` subprocess with `delay_after_commit` where `httpx` times out and retries with the same key
   - Break test: temporarily removed `if existing.request_hash != request_hash:` check in `src/payments/main.py` and confirmed `uv run pytest -v` failed 3 tests (`test_idempotency_conflict_different_args_or_endpoint`, `test_concurrent_same_key_two_different_amounts_one_succeeds_rest_409`, `test_concurrent_same_key_ten_distinct_amounts_one_succeeds_rest_409`; `3 failed, 125 passed`); restored it and confirmed `128 passed`
   - Verified `uv run pytest -v` (`128 passed, 1 warning`), `uv run ruff check .`, `uv run ruff format --check .`, and `bash scripts/verify_step1.sh` (all checks OK)
+- Step 4 part 1 (run leases, fencing, policy, and action ledger; no ARQ/HTTP/AI):
+  - Added hand-written migration `alembic/versions/0003_action_uniques_and_transitions.py` (`revision = "0003"`, `down_revision = "0002"`) without editing migrations `0001` or `0002`:
+    - Added `CONSTRAINT uq_actions_run_id_type UNIQUE (run_id, type)` on `actions`
+    - Updated `fn_actions_final_status()` so `unknown` may only change to `executing` or `succeeded` (leaving `unknown` unchanged is permitted), and `executing` may not return to `proposed`, `awaiting_approval`, or `approved`
+    - `downgrade()` restores the `0002` `fn_actions_final_status()` definition and drops `uq_actions_run_id_type`
+  - Created `src/saferun/leases.py` (`Lease`, `StaleLease`, `acquire`, `assert_lease`, `renew`, `release`, `record_run_event`) using `clock_timestamp()` exclusively and `SELECT ... FOR UPDATE` inside `assert_lease`; every write calls `assert_lease` first in the same transaction
+  - Created `src/saferun/policy.py` (`AUTO_LIMIT_CENTS = 5000`, `CUSTOMER_AUTO_CAP_CENTS = 10000`, `RETURN_WINDOW_DAYS = 30`, `PolicyOrder`, `PolicyDecision`, `PolicyRejected`, `compute_args_hash`, `evaluate_action_policy`) enforcing all SPEC section 4 rules with strict integer cents and canonical JSON SHA-256 hashing matching `payments.main.compute_request_hash`
+  - Created `src/saferun/ledger.py` (`ActionRecord`, `ExecutionTicket`, `ActionNotFound`, `InvalidActionTransition`, `save_action`, `start_execution`, `finish_execution`): derives `customer_id` and email from the run's ticket/customer, locks the `customers` row `FOR UPDATE` before summing auto refunds (excluding `rejected`/`failed`), returns existing `(run_id, type)` unchanged, catches `uq_actions_one_per_order` via savepoint as `PolicyRejected`, commits `action.rejected` `run_events` on policy rejections, and writes `run_events` in the same transaction on state changes
+  - Updated `tests/test_db.py` setups for 4 tests that previously inserted two refunds on the same `run_id`, extended `test_upgrade_downgrade_base_upgrade_again` with a `0002` downgrade check and updated the `head` version assertion from `0002` to `0003` (plus `uq_actions_run_id_type` check), and updated `scripts/verify_step1.sh` to expect `alembic_version` `0003` on `postgres`
+  - Added real PostgreSQL tests in `tests/test_leases_ledger.py` covering 10 concurrent acquires, takeover fencing (different and identical owner names) across every write function, expired-not-taken-over rejection using `clock_timestamp()` inside an open transaction, `FOR UPDATE NOWAIT` lock verification, repeat `save_action` idempotency, every policy rule and boundary (`5000`/`5001`, cap `10000`/`10001`, 30-day delivery boundary, cross-customer order, concurrent one-per-order), 4 concurrent 4000-cent refunds with barrier overlap, all allowed/forbidden `start_execution` and `finish_execution` transitions, and direct SQL tests for both migration `0003` database rules
+  - Break test (1): removed `or row.fencing_token != lease.token` from `src/saferun/leases.py`; failed `tests/test_leases_ledger.py::test_after_takeover_old_lease_rejected_by_all_writes[worker-1]` (`1 failed, 185 passed, 1 warning in 9.13s`); restored
+  - Break test (2): removed `_lock_customer(conn, customer_id)` from `src/saferun/ledger.py`; failed `tests/test_leases_ledger.py::test_four_concurrent_4000_cent_refunds_enforce_customer_cap` (`assert 4 == 2`; `1 failed, 185 passed, 1 warning in 7.17s`); restored
+  - Repeated `test_four_concurrent_4000_cent_refunds_enforce_customer_cap` 10 times with the lock restored: all 10 passed (`1 passed, 57 deselected` each run)
+  - Verified `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -v` (`186 passed, 1 warning in 9.01s`), and `bash scripts/verify_step1.sh` (`postgres alembic_version -> 0003`, all checks passed)
 
 ## Open items
-- Note for Step 4: "a timeout or 5xx means unknown, never failed".
-- Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is intentionally NOT enforced in Step 2. Must be enforced in Steps 4 and 6 (including concurrency protection).
-- Action ledger, job leases, fencing, worker, and reconciler come in Step 4.
+- Note for Step 4 (part 2): worker and reconciler (ARQ + payment HTTP calls) are still pending; "a timeout or 5xx means unknown, never failed".
+- S7 checkpoint fencing (fencing LangGraph checkpoint writes) is still open for Step 6.
+- Policy lives in `src/saferun/policy.py` and Step 6 must use `save_action` (in `src/saferun/ledger.py`) rather than duplicating policy logic or writing to `actions` directly.
+- Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is now enforced in `save_action` (`src/saferun/ledger.py`) under a `customers` row `FOR UPDATE` lock; Step 6 must route proposals through `save_action`.
 
 ## Image tags
 - App base image: `python:3.12-slim`
