@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv 0.13.14
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format check
+        run: uv run ruff format --check .
+
+      - name: Test
+        run: uv run pytest -v
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create .env with random passwords
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          import re
+          import secrets
+
+          text = pathlib.Path(".env.example").read_text()
+          text, n1 = re.subn(
+              r"^POSTGRES_PASSWORD=.*$",
+              f"POSTGRES_PASSWORD={secrets.token_hex(24)}",
+              text,
+              flags=re.MULTILINE,
+          )
+          text, n2 = re.subn(
+              r"^PAYMENTS_DB_PASSWORD=.*$",
+              f"PAYMENTS_DB_PASSWORD={secrets.token_hex(24)}",
+              text,
+              flags=re.MULTILINE,
+          )
+          assert n1 == 1 and n2 == 1, f"expected 1 replacement each, got {n1}, {n2}"
+          pathlib.Path(".env").write_text(text)
+          EOF
+
+      - name: Verify Compose stack
+        run: bash scripts/verify_step1.sh
+
+      - name: Show Compose logs on failure
+        if: failure()
+        run: |
+          docker compose ps --all
+          docker compose logs --no-color
