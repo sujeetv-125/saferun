@@ -16,7 +16,7 @@ import pytest
 import uvicorn
 from alembic.config import Config
 from arq.connections import create_pool
-from arq.worker import Retry
+from arq.worker import Retry, create_worker
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import Engine, create_engine, text
@@ -24,16 +24,18 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from alembic import command
-from saferun import executor, seed
+from saferun import crashpoints, executor, seed
 from saferun.devtools import create_scenario_run
 from saferun.executor import RunProcessResult, get_timeouts, process_run
 from saferun.leases import acquire, release
 from saferun.ledger import finish_execution, save_action, start_execution
 from saferun.policy import PolicyRejected
 from saferun.worker import (
+    DEFAULT_JOB_TIMEOUT_SECONDS,
     MAX_TRIES,
     WorkerSettings,
     enqueue_run,
+    get_job_timeout_seconds,
     get_redis_settings,
     job_id_for_run,
     owner_for_attempt,
@@ -500,8 +502,65 @@ def test_worker_settings_and_retry_helpers() -> None:
     assert owner_for_attempt(jid, 1) != owner_for_attempt(jid, 1)
     assert WorkerSettings.keep_result == 0
     assert WorkerSettings.max_tries == MAX_TRIES == 10
+    assert WorkerSettings.job_timeout == DEFAULT_JOB_TIMEOUT_SECONDS == 60.0
     assert all(fn.keep_result_s == 0 for fn in WorkerSettings.functions)
     assert all(fn.max_tries == 10 for fn in WorkerSettings.functions)
+    assert all(fn.timeout_s is None for fn in WorkerSettings.functions)
+
+    async def _check_worker() -> tuple[float, float]:
+        worker = create_worker(WorkerSettings, handle_signals=False)
+        return worker.job_timeout_s, worker.in_progress_timeout_s
+
+    assert asyncio.run(_check_worker()) == (60.0, 70.0)
+
+
+def test_job_timeout_config_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JOB_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("LEASE_TTL_SECONDS", raising=False)
+    assert get_job_timeout_seconds() == 60.0
+
+    monkeypatch.setenv("LEASE_TTL_SECONDS", "5")
+    monkeypatch.setenv("JOB_TIMEOUT_SECONDS", "12")
+    assert get_job_timeout_seconds() == 12.0
+
+    monkeypatch.setenv("JOB_TIMEOUT_SECONDS", "5")
+    with pytest.raises(ValueError, match="longer than"):
+        get_job_timeout_seconds()
+
+    monkeypatch.setenv("JOB_TIMEOUT_SECONDS", "4")
+    with pytest.raises(ValueError, match="longer than"):
+        get_job_timeout_seconds()
+
+
+def test_crashpoints_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(crashpoints.os, "kill", lambda pid, sig: calls.append((pid, sig)))
+
+    monkeypatch.delenv("CRASH_TESTS_ENABLED", raising=False)
+    monkeypatch.setenv("CRASH_POINT", "after_acquire")
+    crashpoints.hit("after_acquire")
+    assert calls == []
+
+    monkeypatch.setenv("CRASH_TESTS_ENABLED", "true")
+    monkeypatch.setenv("CRASH_POINT", "other_point")
+    crashpoints.hit("after_acquire")
+    assert calls == []
+
+    monkeypatch.setenv("CRASH_POINT", "after_acquire")
+    monkeypatch.delenv("CRASH_MODE", raising=False)
+    crashpoints.hit("after_acquire")
+    assert calls == [(os.getpid(), signal.SIGKILL)]
+
+    calls.clear()
+    monkeypatch.setenv("CRASH_MODE", "stop")
+    crashpoints.hit("after_acquire")
+    assert calls == [(os.getpid(), signal.SIGSTOP)]
+
+    monkeypatch.setenv("CRASH_MODE", "bogus")
+    with pytest.raises(ValueError, match="CRASH_MODE"):
+        crashpoints.hit("after_acquire")
 
 
 # --- Outcome mapping tests ---

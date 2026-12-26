@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import math
 import os
 import socket
 from typing import Any
@@ -10,15 +11,48 @@ from arq.jobs import Job
 from arq.worker import Retry, func
 
 from saferun.db import make_engine
-from saferun.executor import process_run
+from saferun.executor import DEFAULT_LEASE_TTL_SECONDS, _parse_positive_float, process_run
 
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
+DEFAULT_JOB_TIMEOUT_SECONDS = 60.0
 JOB_NAME = "process_run_job"
 MAX_TRIES = 10
 RETRY_BASE_SECONDS = 5
 RETRY_CAP_SECONDS = 30
 HEALTH_CHECK_INTERVAL_SECONDS = 10
 HEALTH_CHECK_KEY = "arq:queue:health-check"
+
+
+def get_job_timeout_seconds(
+    *,
+    job_timeout_s: float | None = None,
+    lease_ttl_s: float | None = None,
+) -> float:
+    ttl = (
+        _parse_positive_float(
+            os.environ.get("LEASE_TTL_SECONDS", str(DEFAULT_LEASE_TTL_SECONDS)),
+            "LEASE_TTL_SECONDS",
+        )
+        if lease_ttl_s is None
+        else float(lease_ttl_s)
+    )
+    job_timeout = (
+        _parse_positive_float(
+            os.environ.get("JOB_TIMEOUT_SECONDS", str(DEFAULT_JOB_TIMEOUT_SECONDS)),
+            "JOB_TIMEOUT_SECONDS",
+        )
+        if job_timeout_s is None
+        else float(job_timeout_s)
+    )
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError(f"LEASE_TTL_SECONDS must be finite and positive, got {ttl!r}")
+    if not math.isfinite(job_timeout) or job_timeout <= 0:
+        raise ValueError(f"JOB_TIMEOUT_SECONDS must be finite and positive, got {job_timeout!r}")
+    if job_timeout <= ttl:
+        raise ValueError(
+            f"JOB_TIMEOUT_SECONDS ({job_timeout}) must be longer than LEASE_TTL_SECONDS ({ttl})"
+        )
+    return job_timeout
 
 
 def job_id_for_run(run_id: UUID) -> str:
@@ -98,6 +132,7 @@ class WorkerSettings:
         )
     ]
     redis_settings = get_redis_settings()
+    job_timeout = get_job_timeout_seconds()
     keep_result = 0
     max_tries = MAX_TRIES
     health_check_interval = HEALTH_CHECK_INTERVAL_SECONDS

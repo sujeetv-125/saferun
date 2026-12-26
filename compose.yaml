@@ -134,6 +134,10 @@ services:
       PAYMENTS_URL: http://payments:8001
       LEASE_TTL_SECONDS: ${LEASE_TTL_SECONDS:-30}
       HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-10}
+      JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS:-60}
+      CRASH_TESTS_ENABLED: ${CRASH_TESTS_ENABLED:-false}
+      CRASH_POINT: ${CRASH_POINT:-}
+      CRASH_MODE: ${CRASH_MODE:-kill}
     depends_on:
       postgres:
         condition: service_healthy

@@ -10,6 +10,7 @@ from uuid import UUID
 import httpx
 from sqlalchemy import Engine, text
 
+from saferun import crashpoints
 from saferun.db import make_engine
 from saferun.leases import Lease, StaleLease, acquire, record_run_event, release, renew
 from saferun.ledger import (
@@ -255,6 +256,8 @@ async def process_run(
         if lease is None:
             return RunProcessResult(acquired=False)
 
+        crashpoints.hit("after_acquire")
+
         stop_event = asyncio.Event()
         stale_event = asyncio.Event()
         renew_task = asyncio.create_task(
@@ -278,6 +281,7 @@ async def process_run(
                 await _stop_renewer(stop_event, renew_task)
                 if stale_event.is_set():
                     return RunProcessResult(acquired=True, stale_lease=True)
+                crashpoints.hit("before_release")
                 await asyncio.to_thread(release, db_engine, lease, "failed")
                 return RunProcessResult(acquired=True, status="failed")
 
@@ -309,9 +313,11 @@ async def process_run(
 
                 is_retry = action.status in ("executing", "unknown")
                 ticket = await asyncio.to_thread(start_execution, db_engine, lease, action.id)
+                crashpoints.hit(f"after_start:{action.type}")
                 outcome, result_payload, needs_attention = await _call_payments(
                     client, base_url, ticket, timeout_s, is_retry=is_retry
                 )
+                crashpoints.hit(f"after_response:{action.type}")
 
                 if stale_event.is_set():
                     return RunProcessResult(acquired=True, stale_lease=True)
@@ -324,6 +330,7 @@ async def process_run(
                     outcome,
                     result_payload,
                 )
+                crashpoints.hit(f"after_finish:{action.type}")
                 statuses[action.id] = finished.status
                 statuses_by_type[action.type] = finished.status
 
@@ -351,6 +358,7 @@ async def process_run(
                     await _stop_renewer(stop_event, renew_task)
                     if stale_event.is_set():
                         return RunProcessResult(acquired=True, stale_lease=True)
+                    crashpoints.hit("before_release")
                     await asyncio.to_thread(release, db_engine, lease, "failed")
                     return RunProcessResult(
                         acquired=True,
@@ -363,6 +371,7 @@ async def process_run(
                     await _stop_renewer(stop_event, renew_task)
                     if stale_event.is_set():
                         return RunProcessResult(acquired=True, stale_lease=True)
+                    crashpoints.hit("before_release")
                     await asyncio.to_thread(release, db_engine, lease, "queued")
                     return RunProcessResult(
                         acquired=True,
@@ -396,6 +405,7 @@ async def process_run(
             await _stop_renewer(stop_event, renew_task)
             if stale_event.is_set():
                 return RunProcessResult(acquired=True, stale_lease=True)
+            crashpoints.hit("before_release")
             await asyncio.to_thread(release, db_engine, lease, target_status)
             return RunProcessResult(acquired=True, status=target_status)
 

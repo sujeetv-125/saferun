@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-4C: Reconciler for stuck runs (complete; Step 4 complete)
+Step 5: Worker crash recovery suite (complete)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -110,11 +110,28 @@
   - Added real PostgreSQL + Redis + payments + ARQ tests in `tests/test_reconciler.py` (9 tests): config defaults/validation, selection/exclusion around both time limits + oldest-first + batch limit + read-only DB snapshot, `FLUSHDB` recovery via real ARQ worker subprocess with 1 payment row, existing job non-duplication, two concurrent reconcilers + two workers causing 1 payment call, expired running run with `executing` action finished with the same idempotency key and 1 payment row, run that exhausted ARQ `max_tries` picked up again after becoming stale, loop surviving an enqueue error and succeeding next pass, and worker `startup`/`shutdown` lifecycle
   - Break test: temporarily removed the expired-lease branch from `find_stuck_runs` in `src/saferun/reconciler.py`; failed 2 tests (`tests/test_reconciler.py::test_selection_states_time_limits_ordering_batch_limit_and_read_only`, `tests/test_reconciler.py::test_expired_running_run_with_executing_action_finishes_with_same_key`; `2 failed, 7 passed, 3 warnings in 3.52s`); restored
   - Verified `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`30 files already formatted`), `uv run pytest -v` (`223 passed, 5 warnings in 23.14s`), `bash scripts/verify_step1.sh` (`saferun-worker-1` healthy, worker health check passed, all checks passed), and `git status --short`
+- Part 1 fix (`4233e57 fix: never mark a retried action as failed`):
+  - Fixed `src/saferun/executor.py` so when `action.status` was already `executing` or `unknown` before `start_execution`, a non-2xx HTTP response never marks the action `failed`: it records `unknown`. On `400`, `404`, `422`, and `409` on such a retry, it writes `action.conflict_needs_attention` (`needs_attention: true`, `status_code`, `reason`) and releases the run as `failed` without automatic retry; timeouts and `5xx` still retry; first attempts keep their existing mapping
+  - Added regression tests in `tests/test_executor_worker.py` (`test_retry_404_after_committed_lost_response_keeps_unknown_and_blocks_second_refund`, parametrized `test_retry_non_2xx_client_errors_record_unknown_and_need_attention`, and parametrized `test_retry_timeouts_and_5xx_still_retry`) and added `args_hash` to `_fetch_actions`
+  - Confirmed 7 new tests failed against the unmodified `executor.py` (`7 failed, 11 passed, 26 deselected in 7.16s`), then passed after the fix (`18 passed, 26 deselected in 6.92s`)
+- Step 5 (crash points, configurable ARQ `job_timeout`, and worker crash recovery suite):
+  - Created `src/saferun/crashpoints.py` (`hit(name)`), which does nothing unless `CRASH_TESTS_ENABLED=true` and `CRASH_POINT == name`, sending `SIGKILL` (`CRASH_MODE=kill`, default) or `SIGSTOP` (`CRASH_MODE=stop`) to `os.getpid()`
+  - Wired `after_acquire`, `after_start:<type>`, `after_response:<type>` (before `finish_execution`), `after_finish:<type>`, and `before_release` in `src/saferun/executor.py`, all strictly outside any open database transaction
+  - Made ARQ `job_timeout` configurable in `src/saferun/worker.py` via `get_job_timeout_seconds()` (`JOB_TIMEOUT_SECONDS`, default `60.0`, validated strictly longer than `LEASE_TTL_SECONDS`, with `func(..., timeout_s=None)` so `Worker.job_timeout_s` governs both execution timeout and `in_progress_timeout_s`)
+  - Checked installed `arq==0.28.0` source (`arq/worker.py:204,276-277,450-476,682-727`): on `SIGKILL`, `arq:in-progress:<job_id>` is never deleted and expires after `max_timeout + 10` seconds (`310s` at ARQ's default `300s`, `70s` at our default `60s`, `12s` at test `JOB_TIMEOUT_SECONDS=2.0`), blocking worker B from picking up the job even after the PostgreSQL lease has expired
+  - Updated `compose.yaml` to pass `JOB_TIMEOUT_SECONDS` (default `60`), `CRASH_TESTS_ENABLED` (default `false`), `CRASH_POINT` (default empty), and `CRASH_MODE` (default `kill`) to `worker`
+  - Added unit tests for `WorkerSettings.job_timeout` / `in_progress_timeout_s`, `get_job_timeout_seconds`, and `crashpoints.hit` in `tests/test_executor_worker.py` (calling `create_worker` inside `asyncio.run(...)` to avoid Python 3.12's `no current event loop` warning)
+  - Created `tests/__init__.py`, `tests/crash/__init__.py`, reusable `tests/crash/harness.py` (real `uvicorn` payments subprocess, real `arq` worker subprocesses with temp-file log capture and `SIGCONT`-before-`SIGTERM`/`SIGKILL` cleanup, `/proc/<pid>/stat` stopped-state check, short timeouts `LEASE_TTL_SECONDS=1.5`/`HTTP_TIMEOUT_SECONDS=0.6`/`JOB_TIMEOUT_SECONDS=2.0`/`RECONCILE_INTERVAL_SECONDS=1`/`RECONCILE_STALE_SECONDS=2`, and shared `assert_run_invariants`), and `tests/crash/test_crash_recovery.py` (18 tests: 8 `refund+email` crash points, 8 `replacement+email` crash points, external `SIGKILL` during `delay_after_commit`, and stale worker `SIGSTOP` at `after_response:refund` -> B completes -> `SIGCONT` A writes nothing comparing `actions`, `runs`, `run_events`, and `fencing_token`)
+  - Break test: temporarily appended `:{fencing_token}` to `Idempotency-Key` in `src/saferun/executor.py`; `uv run pytest -v tests/crash` failed all 18 tests (`18 failed in 241.06s (0:04:01)`): 5 produced 3 rows in `payments` instead of 2 (`after_response:refund`, `after_response:email` on refund+email, `after_response:replacement`, `after_response:email` on replacement+email, and `test_stale_worker_stopped_after_response_writes_nothing_after_sigcont`), 1 timed out waiting for the saved key (`test_external_sigkill_during_delay_after_commit`), and 12 failed on saved-key mismatch; restored `executor.py`
+  - Ran `uv run pytest -v tests/crash` 5 times in a row with zero flakes: `18 passed in 246.33s (0:04:06)`, `18 passed in 246.65s (0:04:06)`, `18 passed in 246.55s (0:04:06)`, `18 passed in 246.28s (0:04:06)`, `18 passed in 246.09s (0:04:06)`
+  - Confirmed all 5 warnings in the full suite are third-party (`fastapi/testclient.py:1` `StarletteDeprecationWarning` and 4 calls via `arq/worker.py:877` `DeprecationWarning`); none are caused by our code
+  - Verified `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`35 files already formatted`), `uv run pytest -v` (`260 passed, 5 warnings in 275.46s (0:04:35)`), `bash scripts/verify_step1.sh` (all checks passed), and `worker` container default env (`JOB_TIMEOUT_SECONDS=60`, `CRASH_TESTS_ENABLED=false`, `CRASH_POINT=""`, `CRASH_MODE=kill`)
 
 ## Open items
 - S7 checkpoint fencing (fencing LangGraph checkpoint writes) is still open for Step 6.
 - Policy lives in `src/saferun/policy.py` and Step 6 must use `save_action` (in `src/saferun/ledger.py`) rather than duplicating policy logic or writing to `actions` directly.
 - Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is now enforced in `save_action` (`src/saferun/ledger.py`) under a `customers` row `FOR NO KEY UPDATE` lock; Step 6 must route proposals through `save_action`.
+- A rejected action must end the run as `"rejected"`, not `"failed"` (open for Step 7).
 
 ## Image tags
 - App base image: `python:3.12-slim`
