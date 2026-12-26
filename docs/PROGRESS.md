@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-4 (part 1): Run leases, fencing, policy, and action ledger (complete; worker and reconciler pending)
+4 (part 2): Action executor, ARQ worker, and devtools (complete; reconciler pending in 4C)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -88,17 +88,32 @@
   - Break test (2): removed `_lock_customer(conn, customer_id)` from `src/saferun/ledger.py`; failed `tests/test_leases_ledger.py::test_four_concurrent_4000_cent_refunds_enforce_customer_cap` (`assert 4 == 2`; `1 failed, 185 passed, 1 warning in 7.17s`); restored
   - Repeated `test_four_concurrent_4000_cent_refunds_enforce_customer_cap` 10 times with the lock restored: all 10 passed (`1 passed, 57 deselected` each run)
   - Verified `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -v` (`186 passed, 1 warning in 9.01s`), and `bash scripts/verify_step1.sh` (`postgres alembic_version -> 0003`, all checks passed)
+- Step 4 part 1 deadlock fix (`e9a1ea1 fix: use FOR NO KEY UPDATE on customer lock to avoid deadlock`):
+  - Added deterministic overlap test `test_concurrent_refund_and_replacement_on_same_order_no_deadlock` in `tests/test_leases_ledger.py` where a refund holds the customer lock while a replacement inserts into `actions` for the same order on a separate run
+  - Reproduced PostgreSQL `DeadlockDetected` on `customers` (`FOR KEY SHARE` from FK trigger vs refund `FOR UPDATE`, waiting on `uq_actions_one_per_order`)
+  - Changed `_lock_customer` in `src/saferun/ledger.py` from `FOR UPDATE` to `FOR NO KEY UPDATE`
+  - Verified both deadlock test and cap test pass (`2 passed, 57 deselected`), confirmed cap test still fails without `_lock_customer` (`assert 4 == 2`), restored, and passed all `59 passed` in `tests/test_leases_ledger.py`
+- Step 4 part 2 (action executor, ARQ worker, and devtools; no AI and no reconciler):
+  - Added `arq==0.28.0` and moved `httpx>=0.29.0` into runtime dependencies via `uv add arq httpx` (also pulled `redis==5.3.1`, `hiredis==3.5.0`, `pyjwt==2.15.1`)
+  - Verified ARQ `0.28.0` behavior directly from installed package source (`arq/worker.py`, `arq/connections.py`, `arq/cli.py`, `arq/constants.py`): `Retry(defer=...)` score scheduling, `max_tries` (`job_try > max_tries`), `_job_id` check against job and result keys, `keep_result=0` disabling result keys in both `finish_job` and `finish_failed_job`, and `arq --check` sentinel key (`health_check_interval + 1`s TTL)
+  - Created `src/saferun/executor.py` (`process_run(run_id, owner)`, `RunProcessResult`, `get_timeouts`): acquires lease (no-op if `None`), sorts refund/replacement before email, executes runnable actions with `start_execution` -> exact saved args and `Idempotency-Key` -> `finish_execution`, maps `200`/`201` -> `succeeded`, `400`/`404`/`422` -> `failed`, `409`/timeout/connection error/5xx/other -> `unknown`, writes `action.conflict_needs_attention` (`needs_attention: true`) and releases as `failed` without auto-retry on `409`, gates `refund_issued`/`replacement_sent` emails on that action being `succeeded` in the same run, stops on unknown and releases as `queued`, releases as `waiting_approval` if any `awaiting_approval`, `completed` if all succeeded, `failed` on any failed or empty actions (with `run.failed` event), renews lease in background (writing nothing more after `StaleLease`), enforces `HTTP_TIMEOUT_SECONDS < LEASE_TTL_SECONDS`, holds no DB transaction during HTTP calls, and runs blocking DB calls via `asyncio.to_thread`
+  - Created `src/saferun/worker.py` (`WorkerSettings`, `process_run_job`, `enqueue_run`, `job_id_for_run`, `owner_for_attempt`, `retry_delay_seconds`): unique owner per attempt, job id `run:{run_id}`, `keep_result = 0` on both `WorkerSettings` and `func(...)`, retry delay `min(5 * attempt, 30)`, `max_tries = 10`, `health_check_interval = 10`, shared SQLAlchemy engine created in `startup` and disposed in `shutdown`
+  - Created `src/saferun/devtools.py` (`python -m saferun.devtools <scenario>` for `small-refund` and `big-refund`): creates a run for the seeded ticket, saves actions through `save_action`, releases lease as `queued`, enqueues in Redis, and prints the run id
+  - Updated `compose.yaml` (added `worker` service with `PAYMENTS_URL`, `DATABASE_URL`, `REDIS_URL`, and `arq saferun.worker.WorkerSettings --check` healthcheck), `scripts/verify_step1.sh` (added `check_worker`), and `.github/workflows/ci.yml` (added `redis:8` service and `TEST_REDIS_URL=redis://127.0.0.1:6379/15` for pytest isolation)
+  - Added real-infrastructure tests in `tests/test_executor_worker.py` (PostgreSQL `saferun_test` + `payments_test`, Redis DB 15, real `uvicorn` payments subprocess, real ARQ worker subprocess): outcome mappings, `error_after_commit` and `delay_after_commit` timeout retries with single payment row and same key, unchanged args after order/customer mutation, email gating, two concurrent workers making one payment call, streaming call longer than TTL keeping lease via renewal with zero `idle in transaction` connections, worker losing lease during call writing nothing, `Retry(defer=5)` check, and full E2E through real ARQ worker + Redis + `devtools` + `--check` + `keep_result=0` requeue check
+  - Break test: temporarily mapped `5xx` to `"failed"` in `src/saferun/executor.py`; failed 7 tests (`test_outcome_mapping_all_status_codes[500-...]`, `[502-...]`, `[503-...]`, `test_error_after_commit_retry_succeeds_with_single_payment_row`, `test_retry_never_changes_args_even_if_order_and_customer_changed`, `test_email_not_sent_when_refund_failed_or_unknown_or_absent`, `test_worker_job_raises_retry_with_expected_delay_on_error_after_commit`; `7 failed, 20 passed in 11.36s`); restored
+  - Verified `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -v` (`214 passed, 1 warning in 20.25s`), and `bash scripts/verify_step1.sh` (`saferun-worker-1` healthy, worker health check passed, all checks passed)
 
 ## Open items
-- Note for Step 4 (part 2): worker and reconciler (ARQ + payment HTTP calls) are still pending; "a timeout or 5xx means unknown, never failed".
+- Open for Step 4C: reconciler (S8) to requeue stuck runs if Redis loses a job, and handling runs left `queued` after ARQ exhausts `max_tries = 10` (attempt 10 raises `Retry`, attempt 11 marks the ARQ job failed and removes it from Redis while the DB run remains `queued`).
 - S7 checkpoint fencing (fencing LangGraph checkpoint writes) is still open for Step 6.
 - Policy lives in `src/saferun/policy.py` and Step 6 must use `save_action` (in `src/saferun/ledger.py`) rather than duplicating policy logic or writing to `actions` directly.
-- Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is now enforced in `save_action` (`src/saferun/ledger.py`) under a `customers` row `FOR UPDATE` lock; Step 6 must route proposals through `save_action`.
+- Customer cap (S4: 10000 cents of automatic refunds per customer, all time; pending and unknown-outcome refunds count toward the cap) is now enforced in `save_action` (`src/saferun/ledger.py`) under a `customers` row `FOR NO KEY UPDATE` lock; Step 6 must route proposals through `save_action`.
 
 ## Image tags
 - App base image: `python:3.12-slim`
 - `uv` binary stage: `ghcr.io/astral-sh/uv:0.13.14` (matches local `uv --version`: `0.13.14`)
-- App image (shared by `migrate`, `payments-migrate`, `api`, and `payments`): `saferun-app:local`
+- App image (shared by `migrate`, `payments-migrate`, `api`, `payments`, and `worker`): `saferun-app:local`
 - `postgres` and `payments-db`: `postgres:18` (resolved to PostgreSQL `18.7 (Debian 18.7-1.pgdg13+5)`, `PGDATA=/var/lib/postgresql/18/docker`, volume target `/var/lib/postgresql`)
 - `redis`: `redis:8` (resolved to Redis server `8.12.2`)
 
@@ -119,7 +134,8 @@
 - `api` web handlers do not yet read `DATABASE_URL`, `REDIS_URL`, or `DEMO_MODE` (`migrate`, `seed`, `payments-migrate`, and `payments` do read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`).
 - `FAULTS_ENABLED=true` inside the Docker Compose `payments` container was not toggled live (tested in pytest with `create_app(..., faults_enabled=True)` and a real `uvicorn` subprocess); `verify_step1.sh` verified the default `FAULTS_ENABLED=false` returns `404`.
 - URL-encoding of special characters in DB passwords inside `DATABASE_URL` was not tested (local `.env` uses hex passwords; CI `test` job uses `postgres`).
-- Compatibility of upcoming libraries (`arq`, `langgraph-checkpoint-postgres`) with PostgreSQL `18.7` and Redis `8.12.2` is not yet verified.
+- Could not directly confirm whether `arq-docs.helpmanual.io` matches ARQ `0.28.0` verbatim versus an earlier version (runtime behavior was verified against the installed `arq==0.28.0` source code instead).
+- Compatibility of `langgraph-checkpoint-postgres` with PostgreSQL `18.7` is not yet verified (`arq==0.28.0` with `redis==5.3.1` and Redis `8.12.2` is now verified via pytest and Compose).
 - `postgres:18` `pg_upgrade --link` behavior was not tested.
 - Did not inspect built image layers/contents to prove `.env` was excluded from the build context beyond verifying `.dockerignore` patterns.
 - `uq_orders_id_customer_price` and `uq_actions_id_args_hash` cannot be directly violated via duplicate rows without hitting `pk_orders` / `pk_actions` first; their definitions are asserted via `pg_constraint`, and enforcement is exercised through `fk_actions_order_customer_price` and `fk_approvals_action_args_hash`.

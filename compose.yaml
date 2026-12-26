@@ -123,6 +123,32 @@ services:
       retries: 10
       start_period: 10s
 
+  worker:
+    image: saferun-app:local
+    build: .
+    command: ["arq", "saferun.worker.WorkerSettings"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-saferun}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-saferun}
+      REDIS_URL: redis://redis:6379/0
+      PAYMENTS_URL: http://payments:8001
+      LEASE_TTL_SECONDS: ${LEASE_TTL_SECONDS:-30}
+      HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      payments:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "arq", "saferun.worker.WorkerSettings", "--check"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
 volumes:
   postgres_data:
   payments_db_data:

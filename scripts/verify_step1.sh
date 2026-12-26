@@ -164,6 +164,16 @@ check_http_status() {
   echo "OK: $name ($method $url) -> HTTP $http_code"
 }
 
+check_worker() {
+  if ! docker compose exec -T worker arq saferun.worker.WorkerSettings --check; then
+    echo "FAIL: worker health check failed" >&2
+    failures=$((failures + 1))
+    return
+  fi
+
+  echo "OK: worker health check passed"
+}
+
 check_health "api" "http://127.0.0.1:8000/health" '{"status":"ok","service":"api"}'
 check_health "payments" "http://127.0.0.1:8001/health" '{"status":"ok","service":"payments"}'
 check_postgres "postgres"
@@ -173,10 +183,11 @@ check_alembic_version "payments-db" "0001"
 check_table_exists "payments-db" "operations"
 check_http_status "payments faults disabled" "POST" "http://127.0.0.1:8001/admin/faults" "404"
 check_redis
+check_worker
 
 if [[ "$failures" -ne 0 ]]; then
   echo "FAIL: $failures check(s) failed." >&2
   exit 1
 fi
 
-echo "All Step 1-3 verification checks passed."
+echo "All Step 1-4B verification checks passed."
