@@ -21,14 +21,15 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from alembic import command
 from saferun import executor, seed
 from saferun.devtools import create_scenario_run
 from saferun.executor import RunProcessResult, get_timeouts, process_run
 from saferun.leases import acquire, release
-from saferun.ledger import save_action
+from saferun.ledger import finish_execution, save_action, start_execution
+from saferun.policy import PolicyRejected
 from saferun.worker import (
     MAX_TRIES,
     WorkerSettings,
@@ -397,7 +398,8 @@ def _fetch_actions(engine: Engine, run_id: uuid.UUID) -> list[Any]:
             conn.execute(
                 text(
                     """
-                    SELECT id, type, status, amount_cents, args, idempotency_key, result, is_auto
+                    SELECT id, type, status, amount_cents, args, args_hash,
+                           idempotency_key, result, is_auto
                     FROM actions
                     WHERE run_id = :run_id
                     ORDER BY CASE WHEN type IN ('refund', 'replacement') THEN 0 ELSE 1 END, type
@@ -883,6 +885,246 @@ def test_retry_never_changes_args_even_if_order_and_customer_changed(
     assert ops[1].recipient == "original@example.com"
     assert ops[1].template == "refund_issued"
     assert ops[1].idempotency_key == email_action.idempotency_key
+
+
+def test_retry_404_after_committed_lost_response_keeps_unknown_and_blocks_second_refund(
+    app_engine: Engine,
+    payments_engine: Engine,
+    payments_server_url: str,
+) -> None:
+    cid, oid, rid = _prepare_refund_and_email_run(app_engine, amount_cents=2000, include_email=True)
+    with httpx.Client(timeout=5.0) as client:
+        resp = client.post(
+            f"{payments_server_url}/admin/faults",
+            json={"mode": "error_after_commit", "operation": "refund", "times": 1, "delay_ms": 0},
+        )
+        assert resp.status_code == 201
+
+    first = asyncio.run(
+        process_run(
+            rid,
+            "worker-try-1",
+            engine=app_engine,
+            payments_url=payments_server_url,
+            lease_ttl_s=5.0,
+            http_timeout_s=2.0,
+        )
+    )
+    assert first == RunProcessResult(acquired=True, status="queued", should_retry=True)
+    refund_1, email_1 = _fetch_actions(app_engine, rid)
+    assert refund_1.status == "unknown"
+    assert email_1.status == "proposed"
+    ops = _fetch_operations(payments_engine)
+    assert len(ops) == 1
+    assert ops[0].idempotency_key == refund_1.idempotency_key
+
+    calls: list[str] = []
+    stub_app = FastAPI()
+
+    @stub_app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @stub_app.post("/refunds")
+    def refund() -> JSONResponse:
+        calls.append("/refunds")
+        return JSONResponse(status_code=404, content={"detail": "not found"})
+
+    @stub_app.post("/emails")
+    def email() -> JSONResponse:
+        calls.append("/emails")
+        return JSONResponse(status_code=201, content={"status": "succeeded"})
+
+    with _ThreadedUvicorn(stub_app) as server:
+        second = asyncio.run(
+            process_run(
+                rid,
+                "worker-try-2",
+                engine=app_engine,
+                payments_url=server.base_url,
+                lease_ttl_s=5.0,
+                http_timeout_s=2.0,
+            )
+        )
+
+    assert calls == ["/refunds"]
+    assert second == RunProcessResult(
+        acquired=True,
+        status="failed",
+        should_retry=False,
+        needs_attention=True,
+    )
+    refund_2, email_2 = _fetch_actions(app_engine, rid)
+    assert refund_2.status == "unknown"
+    assert email_2.status == "proposed"
+    run_row = _fetch_run(app_engine, rid)
+    assert run_row.status == "failed"
+    assert run_row.lease_owner is None
+    assert run_row.lease_expires_at is None
+    attention_events = [
+        e for e in _fetch_events(app_engine, rid) if e["payload"].get("needs_attention") is True
+    ]
+    assert len(attention_events) == 1
+    assert attention_events[0]["payload"]["status_code"] == 404
+
+    # A second refund for the same order must still be blocked by policy and the DB constraint.
+    tid2 = uuid.uuid4()
+    rid2 = uuid.uuid4()
+    with app_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO tickets (id, customer_id, subject, body, order_ref) "
+                "VALUES (:id, :cid, 'Again', 'Refund again', :order_ref)"
+            ),
+            {"id": tid2, "cid": cid, "order_ref": str(oid)},
+        )
+        conn.execute(
+            text("INSERT INTO runs (id, ticket_id, status) VALUES (:id, :tid, 'queued')"),
+            {"id": rid2, "tid": tid2},
+        )
+    lease2 = acquire(app_engine, rid2, "setup-2", ttl=30)
+    assert lease2 is not None
+    with pytest.raises(PolicyRejected, match="already"):
+        save_action(app_engine, lease2, "refund", order_id=oid, amount_cents=2000)
+    with pytest.raises(IntegrityError):
+        with app_engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO actions (
+                        run_id, type, customer_id, order_id, order_price_cents,
+                        amount_cents, args, args_hash, idempotency_key, is_auto, status
+                    )
+                    VALUES (
+                        :run_id, 'refund', :cid, :oid, 2000,
+                        2000, CAST(:args AS jsonb), :args_hash, :key, true, 'proposed'
+                    )
+                    """
+                ),
+                {
+                    "run_id": rid2,
+                    "cid": cid,
+                    "oid": oid,
+                    "args": json.dumps({"order_id": str(oid), "amount_cents": 2000}),
+                    "args_hash": refund_1.args_hash,
+                    "key": f"{rid2}:refund",
+                },
+            )
+
+
+@pytest.mark.parametrize("initial_status", ["executing", "unknown"])
+@pytest.mark.parametrize("status_code", [400, 404, 422, 409])
+def test_retry_non_2xx_client_errors_record_unknown_and_need_attention(
+    app_engine: Engine,
+    initial_status: str,
+    status_code: int,
+) -> None:
+    _, _, rid = _prepare_refund_and_email_run(app_engine, amount_cents=2000, include_email=True)
+    refund_action, _ = _fetch_actions(app_engine, rid)
+    lease = acquire(app_engine, rid, "prev-worker", ttl=30)
+    assert lease is not None
+    start_execution(app_engine, lease, refund_action.id)
+    if initial_status == "unknown":
+        finish_execution(app_engine, lease, refund_action.id, "unknown", {"error": "timeout"})
+    release(app_engine, lease, "queued")
+
+    calls: list[str] = []
+    stub_app = FastAPI()
+
+    @stub_app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @stub_app.post("/refunds")
+    def refund() -> JSONResponse:
+        calls.append("/refunds")
+        return JSONResponse(status_code=status_code, content={"detail": f"err-{status_code}"})
+
+    @stub_app.post("/emails")
+    def email() -> JSONResponse:
+        calls.append("/emails")
+        return JSONResponse(status_code=201, content={"status": "succeeded"})
+
+    with _ThreadedUvicorn(stub_app) as server:
+        result = asyncio.run(
+            process_run(
+                rid,
+                "retry-worker",
+                engine=app_engine,
+                payments_url=server.base_url,
+                lease_ttl_s=5.0,
+                http_timeout_s=2.0,
+            )
+        )
+
+    assert calls == ["/refunds"]
+    assert result == RunProcessResult(
+        acquired=True,
+        status="failed",
+        should_retry=False,
+        needs_attention=True,
+    )
+    refund_after, email_after = _fetch_actions(app_engine, rid)
+    assert refund_after.status == "unknown"
+    assert email_after.status == "proposed"
+    assert _fetch_run(app_engine, rid).status == "failed"
+    attention_events = [
+        e for e in _fetch_events(app_engine, rid) if e["payload"].get("needs_attention") is True
+    ]
+    assert len(attention_events) == 1
+    assert attention_events[0]["payload"]["status_code"] == status_code
+
+
+@pytest.mark.parametrize("initial_status", ["executing", "unknown"])
+@pytest.mark.parametrize("mode", [500, 502, 503, "timeout"])
+def test_retry_timeouts_and_5xx_still_retry(
+    app_engine: Engine,
+    initial_status: str,
+    mode: int | str,
+) -> None:
+    _, _, rid = _prepare_refund_and_email_run(app_engine, amount_cents=2000, include_email=True)
+    refund_action, _ = _fetch_actions(app_engine, rid)
+    lease = acquire(app_engine, rid, "prev-worker", ttl=30)
+    assert lease is not None
+    start_execution(app_engine, lease, refund_action.id)
+    if initial_status == "unknown":
+        finish_execution(app_engine, lease, refund_action.id, "unknown", {"error": "prev"})
+    release(app_engine, lease, "queued")
+
+    stub_app = FastAPI()
+
+    @stub_app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @stub_app.post("/refunds")
+    async def refund() -> JSONResponse:
+        if mode == "timeout":
+            await asyncio.sleep(0.5)
+            return JSONResponse(status_code=201, content={"status": "succeeded"})
+        return JSONResponse(status_code=int(mode), content={"detail": "server-error"})
+
+    with _ThreadedUvicorn(stub_app) as server:
+        result = asyncio.run(
+            process_run(
+                rid,
+                "retry-worker",
+                engine=app_engine,
+                payments_url=server.base_url,
+                lease_ttl_s=5.0,
+                http_timeout_s=0.1 if mode == "timeout" else 2.0,
+            )
+        )
+
+    assert result == RunProcessResult(acquired=True, status="queued", should_retry=True)
+    refund_after, email_after = _fetch_actions(app_engine, rid)
+    assert refund_after.status == "unknown"
+    assert email_after.status == "proposed"
+    assert _fetch_run(app_engine, rid).status == "queued"
+    attention_events = [
+        e for e in _fetch_events(app_engine, rid) if e["payload"].get("needs_attention") is True
+    ]
+    assert attention_events == []
 
 
 # --- Email gating tests ---

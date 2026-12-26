@@ -145,7 +145,11 @@ def _map_http_status(status_code: int) -> str:
     return "unknown"
 
 
-def _classify_response(response: httpx.Response) -> tuple[str, dict[str, Any], bool]:
+def _classify_response(
+    response: httpx.Response,
+    *,
+    is_retry: bool = False,
+) -> tuple[str, dict[str, Any], bool]:
     status_code = response.status_code
     outcome = _map_http_status(status_code)
     body = _safe_response_body(response)
@@ -154,6 +158,14 @@ def _classify_response(response: httpx.Response) -> tuple[str, dict[str, Any], b
         return "succeeded", result, False
     if status_code == 409:
         return "unknown", {"status_code": 409, "body": body, "conflict": True}, True
+    if is_retry:
+        if status_code in FAILED_HTTP_STATUSES:
+            return (
+                "unknown",
+                {"status_code": status_code, "body": body, "needs_attention": True},
+                True,
+            )
+        return "unknown", {"status_code": status_code, "body": body}, False
     return outcome, {"status_code": status_code, "body": body}, False
 
 
@@ -162,6 +174,8 @@ async def _call_payments(
     base_url: str,
     ticket: ExecutionTicket,
     http_timeout_s: float,
+    *,
+    is_retry: bool = False,
 ) -> tuple[str, dict[str, Any], bool]:
     endpoint = ACTION_ENDPOINTS.get(ticket.type)
     if endpoint is None:
@@ -180,7 +194,7 @@ async def _call_payments(
         return "unknown", {"error": type(exc).__name__, "detail": str(exc)}, False
     except Exception as exc:
         return "unknown", {"error": type(exc).__name__, "detail": str(exc)}, False
-    return _classify_response(response)
+    return _classify_response(response, is_retry=is_retry)
 
 
 async def _renew_loop(
@@ -293,9 +307,10 @@ async def process_run(
                         unmet_email_ids.append(str(action.id))
                         continue
 
+                is_retry = action.status in ("executing", "unknown")
                 ticket = await asyncio.to_thread(start_execution, db_engine, lease, action.id)
-                outcome, result_payload, is_conflict = await _call_payments(
-                    client, base_url, ticket, timeout_s
+                outcome, result_payload, needs_attention = await _call_payments(
+                    client, base_url, ticket, timeout_s, is_retry=is_retry
                 )
 
                 if stale_event.is_set():
@@ -312,9 +327,13 @@ async def process_run(
                 statuses[action.id] = finished.status
                 statuses_by_type[action.type] = finished.status
 
-                if is_conflict:
+                if needs_attention:
                     if stale_event.is_set():
                         return RunProcessResult(acquired=True, stale_lease=True)
+                    status_code = result_payload.get("status_code")
+                    reason = (
+                        "idempotency_conflict" if status_code == 409 else "retry_non_2xx_response"
+                    )
                     await asyncio.to_thread(
                         record_run_event,
                         db_engine,
@@ -325,8 +344,8 @@ async def process_run(
                             "type": action.type,
                             "idempotency_key": ticket.idempotency_key,
                             "needs_attention": True,
-                            "status_code": 409,
-                            "reason": "idempotency_conflict",
+                            "status_code": status_code,
+                            "reason": reason,
                         },
                     )
                     await _stop_renewer(stop_event, renew_task)
