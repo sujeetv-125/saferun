@@ -75,6 +75,35 @@ def acquire(
     return Lease(run_id=row.id, owner=row.lease_owner, token=int(row.fencing_token))
 
 
+ASSERT_LEASE_SELECT_PSYCOPG = """
+SELECT status,
+       lease_owner,
+       fencing_token,
+       (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp())
+           AS lease_valid
+FROM runs
+WHERE id = %s
+FOR UPDATE
+"""
+
+
+def validate_lease_row(
+    *,
+    lease: Lease,
+    status: str | None,
+    lease_owner: str | None,
+    fencing_token: int | None,
+    lease_valid: bool | None,
+) -> None:
+    if (
+        status != "running"
+        or lease_owner != lease.owner
+        or fencing_token != lease.token
+        or not lease_valid
+    ):
+        raise StaleLease(f"Lease is stale or invalid for run {lease.run_id}")
+
+
 def assert_lease(conn: Connection, lease: Lease) -> None:
     """Lock the run row FOR UPDATE and verify the lease is current and unexpired."""
     row = conn.execute(
@@ -92,14 +121,15 @@ def assert_lease(conn: Connection, lease: Lease) -> None:
         ),
         {"run_id": lease.run_id},
     ).fetchone()
-    if (
-        row is None
-        or row.status != "running"
-        or row.lease_owner != lease.owner
-        or row.fencing_token != lease.token
-        or not row.lease_valid
-    ):
+    if row is None:
         raise StaleLease(f"Lease is stale or invalid for run {lease.run_id}")
+    validate_lease_row(
+        lease=lease,
+        status=row.status,
+        lease_owner=row.lease_owner,
+        fencing_token=row.fencing_token,
+        lease_valid=row.lease_valid,
+    )
 
 
 def renew(

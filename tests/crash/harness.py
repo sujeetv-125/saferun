@@ -194,6 +194,10 @@ def ensure_and_reset_db(test_url: URL, expected_name: str, alembic_ini: pathlib.
     os.environ["DATABASE_URL"] = test_url.render_as_string(hide_password=False)
     try:
         command.upgrade(Config(str(alembic_ini)), "head")
+        if alembic_ini == ALEMBIC_INI:
+            from saferun.checkpoints import setup_checkpoints
+
+            setup_checkpoints(os.environ["DATABASE_URL"])
     finally:
         if previous is None:
             os.environ.pop("DATABASE_URL", None)

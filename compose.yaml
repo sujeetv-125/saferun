@@ -47,7 +47,7 @@ services:
   migrate:
     image: saferun-app:local
     build: .
-    command: ["alembic", "upgrade", "head"]
+    command: ["python", "-m", "saferun.migrate"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-saferun}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-saferun}
     depends_on:
