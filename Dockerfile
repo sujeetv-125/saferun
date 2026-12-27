@@ -27,4 +27,4 @@ RUN groupadd --system app \
 
 USER app
 
-CMD ["uvicorn", "saferun.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "saferun.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]

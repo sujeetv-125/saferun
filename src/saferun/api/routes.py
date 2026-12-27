@@ -10,17 +10,29 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, StrictStr
 from sqlalchemy import Engine, text
 
 from saferun.api.auth import (
     AUTH_REQUIRED_DETAIL,
+    SESSION_COOKIE_NAME,
     AuthSession,
     SanitizedValidationRoute,
+    get_auth_settings,
     get_db_engine,
     require_demo_mode,
     require_session,
     require_visitor,
+)
+from saferun.api.sse import (
+    INVALID_LAST_EVENT_ID_DETAIL,
+    SSE_HEADERS,
+    RunEventResponse,
+    fetch_run_events_snapshot,
+    get_sse_settings,
+    parse_last_event_id,
+    stream_run_events,
 )
 from saferun.approvals import (
     ActionAlreadyDecidedError,
@@ -121,12 +133,6 @@ class ActionDecisionRequest(BaseModel):
 class ActionDecisionResponse(BaseModel):
     run_id: str
     status: str
-
-
-class RunEventResponse(BaseModel):
-    id: int
-    type: str
-    created_at: datetime
 
 
 class RunActionResponse(BaseModel):
@@ -758,6 +764,59 @@ async def get_run_detail(
             headers={"Cache-Control": "no-store"},
         )
     return run_detail
+
+
+@api_router.get("/runs/{run_id}/events")
+async def stream_run_events_endpoint(
+    run_id: UUID,
+    request: Request,
+    session: Annotated[AuthSession, Depends(require_session)],
+) -> StreamingResponse:
+    try:
+        last_id = parse_last_event_id(request.headers.getlist("last-event-id"))
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=INVALID_LAST_EVENT_ID_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+
+    raw_token = request.cookies.get(SESSION_COOKIE_NAME) or ""
+    engine = get_db_engine(request)
+    initial_snapshot = await asyncio.to_thread(
+        fetch_run_events_snapshot,
+        engine,
+        raw_token=raw_token,
+        session=session,
+        run_id=run_id,
+        last_id=last_id,
+    )
+    if not initial_snapshot.session_active or (
+        session.role == "visitor" and not get_auth_settings(request).demo_mode
+    ):
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_DETAIL)
+    if initial_snapshot.run_status is None:
+        raise HTTPException(
+            status_code=404,
+            detail=RUN_NOT_FOUND_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    sse_settings = get_sse_settings(request)
+    return StreamingResponse(
+        stream_run_events(
+            request=request,
+            engine=engine,
+            raw_token=raw_token,
+            session=session,
+            run_id=run_id,
+            last_id=last_id,
+            initial_snapshot=initial_snapshot,
+            sse_settings=sse_settings,
+        ),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
 
 
 @api_router.get("/ledger", response_model=list[LedgerActionResponse])

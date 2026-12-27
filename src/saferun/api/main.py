@@ -13,6 +13,7 @@ from saferun.api.auth import (
     warn_if_operator_hash_unusable,
 )
 from saferun.api.routes import api_router
+from saferun.api.sse import SSESettings
 
 
 def create_app(
@@ -20,6 +21,7 @@ def create_app(
     engine: Engine | None = None,
     settings: AuthSettings | None = None,
     redis_url: str | None = None,
+    sse_settings: SSESettings | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -41,6 +43,7 @@ def create_app(
     app.state.db_engine_lock = threading.Lock()
     app.state.auth_settings = settings
     app.state.redis_url = redis_url
+    app.state.sse_settings = sse_settings
     app.add_middleware(CSRFMiddleware)
 
     @app.get("/health")

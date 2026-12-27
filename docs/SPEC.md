@@ -91,3 +91,7 @@ All rules are enforced in code and/or database constraints, never only in prompt
 - Visitors see only their own data. Anything else returns 404.
 - The API starts at most one run per ticket. Starting again returns that run.
 - Visitor sessions are rejected when demo mode is off.
+
+## Live events
+- Run events are streamed with SSE, read from PostgreSQL, with the same ownership rules as other reads.
+- Reconnecting with Last-Event-ID must neither lose nor repeat events.

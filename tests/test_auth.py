@@ -597,6 +597,7 @@ def test_require_operator_rejects_visitor_on_test_only_app(
         "/tickets/{ticket_id}/runs",
         "/actions/{action_id}/decision",
         "/runs/{run_id}",
+        "/runs/{run_id}/events",
         "/ledger",
     }
 
