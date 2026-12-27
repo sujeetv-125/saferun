@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-Step 8B-1: Demo tickets, run start, and read endpoints (complete; full test suite passed; no approval endpoints yet)
+Step 8B-2: HTTP approve/reject endpoint (complete; full test suite passed; not yet verified live in Docker Compose)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -221,9 +221,20 @@ Step 8B-1: Demo tickets, run start, and read endpoints (complete; full test suit
   - Updated `tests/test_auth.py` exact OpenAPI route assertion to include the 6 new Step 8B-1 routes
   - Added `tests/test_demo_api.py` (12 tests covering all 3 scenarios to `completed`/`waiting_approval`/`completed` with FakeLLM, unknown fields/operator rejection, cap of 5 sequential & concurrent, 8 concurrent run starts creating 1 run & 1 refund, ownership isolation & identical `404`s, filtered lists & operator visibility, unauthenticated `401`, missing/invalid CSRF `403`, demo-off blocking creation & old visitor sessions, Redis down refused + hanging TCP returning `202` in `< 4s` with real reconciler recovering both runs, no idempotency keys/lease fields/raw payloads in responses, and `agent-all` skipping owned tickets)
   - Verified: `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`52 files already formatted`), `uv run pytest -v tests/test_db.py` (`93 passed in 0.88s`), `uv run pytest -v tests/test_auth.py tests/test_demo_api.py` (`49 passed in 20.89s`), and full `uv run pytest -v` (`408 passed, 5 warnings in 402.82s (0:06:42)`)
+  - Live verification: verified live (reported by user).
+- Step 8B-2 (HTTP approve/reject endpoint):
+  - Added `POST /actions/{action_id}/decision` in `src/saferun/api/routes.py` with `ActionDecisionRequest` (`extra="forbid"`, `args_hash: StrictStr`, `decision: Literal["approve", "reject"]`) and `ActionDecisionResponse` (`{"run_id", "status"}` returning committed run status `"queued"`)
+  - Enforces CSRF (`403`), session (`401`, rejecting visitors when `DEMO_MODE=false`), sanitized validation (`422` rejecting unknown fields including injected `decided_by`), and `Cache-Control: no-store` on all responses
+  - Enforces visitor ownership in PostgreSQL (`actions JOIN runs JOIN tickets WHERE a.id = :action_id AND t.owner_subject = :owner_subject`) before calling `approvals.decide()`, returning identical `404` for unowned and nonexistent actions even with a correct hash; operator may decide any action
+  - Delegates validation and persistence to existing `approvals.decide(..., decided_by=session.subject, engine=engine, enqueue_fn=_noop_enqueue)` without modifying `approvals.py`, committing before calling async `saferun.runs.try_enqueue_run()` (`<= 2.0s` timeout so Redis outages still return `200` and leave recovery to the reconciler); maps `ArgsHashMismatchError`, `ActionAlreadyDecidedError`, `RunNotWaitingApprovalError`, and `ActionNotAwaitingApprovalError` to `409` with short fixed messages that never reveal hashes
+  - Updated `src/saferun/devtools.py` `approve`/`reject` to pass `enqueue_fn=_enqueue_after_decision` delegating to `saferun.runs.enqueue_runs((run_id,), raise_if_already_queued=False)` so API and devtools share `saferun.runs` enqueue logic without touching `approvals.py`
+  - Updated `tests/test_auth.py` exact OpenAPI route set assertion to add `"/actions/{action_id}/decision"`
+  - Added `tests/test_decisions_api.py` (11 tests with FakeLLM and real worker subprocesses: approve 1 refund + 1 email, reject 0 refunds + `request_rejected` email, wrong hash then correct hash + second decision `409`, non-waiting run & non-awaiting action `409`, concurrent approve vs reject winner matching payments, 8 concurrent approves yielding one `200` and one refund, visitor B identical `404` with right/wrong hash + seeded action + operator deciding visitor action even with `DEMO_MODE=false`, `decided_by == session.subject` unaffected by query/header, injected `decided_by` and invalid bodies `422` sanitized, unauthenticated `401` + missing/invalid CSRF `403` + demo-off visitor `401`, Redis refused & hanging TCP returning `200` in `< 4s` with reconciler completing both runs, and `devtools._enqueue_after_decision` using shared `runs.enqueue_runs`)
+  - Left `approvals.py`, `policy.py`, `ledger.py`, `executor.py`, `leases.py`, `checkpoints.py`, `agent.py`, `reconciler.py`, `payments`, migrations, and `SPEC.md` untouched
+  - Verified: `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`53 files already formatted`), `uv run pytest -v tests/test_auth.py tests/test_decisions_api.py tests/test_approvals.py` (`59 passed in 47.22s`), and full `uv run pytest -v` (`419 passed, 5 warnings in 428.82s (0:07:08)`)
 
 ## Open items
-- Step 8: 8A (authentication, verified live with Docker Compose) and 8B-1 (demo tickets, run start, read endpoints) complete — **deployment must set `COOKIE_SECURE=true`** (compose defaults to `false` for local HTTP). Still open: 8B-2/8C (approval API routes supplying `decided_by` from session, SSE with reconnect) and 8D (rate limits, including **login rate limiting**).
+- Step 8: 8A (authentication, verified live with Docker Compose), 8B-1 (demo tickets, run start, read endpoints, verified live), and 8B-2 (HTTP approve/reject endpoint) complete — **deployment must set `COOKIE_SECURE=true`** (compose defaults to `false` for local HTTP). Still open: 8C (SSE with reconnect) and 8D (rate limits, including **login rate limiting**).
 - Step 9: Demo timeouts — ARQ's `in_progress_timeout_s` recovery is `70s` at the default `JOB_TIMEOUT_SECONDS=60`; tune/document demo timeouts for the live crash demo UI.
 - Step 10: Measure intent accuracy — in the live Gemini `agent-all` run, Gemini returned `no_action` for 2 tickets, unlike the fake run.
 
@@ -248,7 +259,7 @@ Step 8B-1: Demo tickets, run start, and read endpoints (complete; full test suit
 - Used `async def` handlers with `await asyncio.sleep(...)` and `run_in_threadpool` (with `pool_size=20, max_overflow=20` on `payments` engine) so delays neither block the event loop nor hold a database transaction open, while 20 concurrent requests hit PostgreSQL genuinely in parallel.
 
 ## Unverified points
-- `api` reads `DATABASE_URL`, `REDIS_URL`, and the auth settings (including reused `DEMO_MODE`); Step 8A (`/auth/*` and `scripts/set_operator_password.sh`) was verified live with Docker Compose by the user, while Step 8B-1 (`/demo/tickets`, `/tickets`, `/tickets/{id}/runs`, `/runs/{id}`, `/ledger`) has been verified via pytest against PostgreSQL, Redis, payments, and ARQ worker subprocesses (not yet re-run live in Docker Compose). `migrate`, `seed`, `payments-migrate`, and `payments` read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`.
+- `api` reads `DATABASE_URL`, `REDIS_URL`, and the auth settings (including reused `DEMO_MODE`); Step 8A (`/auth/*` and `scripts/set_operator_password.sh`) and Step 8B-1 (`/demo/tickets`, `/tickets`, `/tickets/{id}/runs`, `/runs/{id}`, `/ledger`) were verified live by the user, while Step 8B-2 (`POST /actions/{action_id}/decision`) has been verified via pytest against PostgreSQL, Redis, payments, and ARQ worker subprocesses (not yet verified live in Docker Compose). `migrate`, `seed`, `payments-migrate`, and `payments` read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`.
 - `FAULTS_ENABLED=true` inside the Docker Compose `payments` container was not toggled live (tested in pytest with `create_app(..., faults_enabled=True)` and a real `uvicorn` subprocess); `verify_step1.sh` verified the default `FAULTS_ENABLED=false` returns `404`.
 - URL-encoding of special characters in DB passwords inside `DATABASE_URL` was not tested (local `.env` uses hex passwords; CI `test` job uses `postgres`).
 - Could not directly confirm whether `arq-docs.helpmanual.io` matches ARQ `0.28.0` verbatim versus an earlier version (runtime behavior was verified against the installed `arq==0.28.0` source code instead).

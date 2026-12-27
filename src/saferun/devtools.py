@@ -206,6 +206,10 @@ async def _enqueue_many(run_ids: tuple[uuid.UUID, ...], redis_url: str | None = 
     await enqueue_runs(run_ids, redis_url=redis_url, raise_if_already_queued=True)
 
 
+def _enqueue_after_decision(run_id: uuid.UUID) -> None:
+    asyncio.run(enqueue_runs((run_id,), raise_if_already_queued=False))
+
+
 def run_agent_all() -> tuple[list[uuid.UUID], list[SkippedTicket]]:
     engine = make_engine()
     try:
@@ -325,7 +329,13 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(1) from None
         decision = "approved" if parsed.command == "approve" else "rejected"
         try:
-            result = decide(action_id, args_hash, decision, decided_by="devtools")
+            result = decide(
+                action_id,
+                args_hash,
+                decision,
+                decided_by="devtools",
+                enqueue_fn=_enqueue_after_decision,
+            )
         except ApprovalError as exc:
             print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
             raise SystemExit(1) from None

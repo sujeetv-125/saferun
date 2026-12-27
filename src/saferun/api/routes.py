@@ -1,4 +1,4 @@
-"""Demo ticket creation, run start, and read endpoints (Step 8B-1)."""
+"""Demo ticket creation, run start, approval decisions, and read endpoints."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictStr
 from sqlalchemy import Engine, text
 
 from saferun.api.auth import (
@@ -22,12 +22,34 @@ from saferun.api.auth import (
     require_session,
     require_visitor,
 )
+from saferun.approvals import (
+    ActionAlreadyDecidedError,
+    ActionNotAwaitingApprovalError,
+    ActionNotFoundError,
+    ApprovalDecisionResult,
+    ArgsHashMismatchError,
+    InvalidApproverError,
+    InvalidDecisionError,
+    RunNotWaitingApprovalError,
+    decide,
+)
 from saferun.runs import start_or_get_ticket_run, try_enqueue_run
 
 DEMO_TICKET_LIMIT = 5
 TICKET_NOT_FOUND_DETAIL = "Ticket not found"
 RUN_NOT_FOUND_DETAIL = "Run not found"
+ACTION_NOT_FOUND_DETAIL = "Action not found"
+ACTION_HASH_MISMATCH_DETAIL = "Action hash mismatch"
+ACTION_ALREADY_DECIDED_DETAIL = "Action already decided"
+RUN_NOT_WAITING_APPROVAL_DETAIL = "Run is not waiting for approval"
+ACTION_NOT_AWAITING_APPROVAL_DETAIL = "Action is not awaiting approval"
+INVALID_DECISION_DETAIL = "Invalid decision"
 DEMO_TICKET_LIMIT_DETAIL = "Demo ticket limit reached (maximum 5 per session)"
+
+ACTION_DECISION_MAP: dict[str, str] = {
+    "approve": "approved",
+    "reject": "rejected",
+}
 
 DemoScenarioName = Literal["small_refund", "large_refund", "replacement"]
 
@@ -85,6 +107,18 @@ class TicketResponse(BaseModel):
 
 
 class RunStartResponse(BaseModel):
+    run_id: str
+    status: str
+
+
+class ActionDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    args_hash: StrictStr
+    decision: Literal["approve", "reject"]
+
+
+class ActionDecisionResponse(BaseModel):
     run_id: str
     status: str
 
@@ -446,6 +480,47 @@ def _get_run_detail_query(
     )
 
 
+def _noop_enqueue(_run_id: UUID) -> None:
+    """Defer resume enqueue to async try_enqueue_run after decide() commits."""
+
+
+def _visitor_owns_action(engine: Engine, action_id: UUID, owner_subject: str) -> bool:
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                """
+                SELECT 1
+                FROM actions a
+                JOIN runs r ON r.id = a.run_id
+                JOIN tickets t ON t.id = r.ticket_id
+                WHERE a.id = :action_id
+                  AND t.owner_subject = :owner_subject
+                """
+            ),
+            {"action_id": action_id, "owner_subject": owner_subject},
+        ).fetchone()
+    return row is not None
+
+
+def _decide_action_for_session(
+    engine: Engine,
+    session: AuthSession,
+    action_id: UUID,
+    args_hash: str,
+    decision: Literal["approve", "reject"],
+) -> ApprovalDecisionResult:
+    if session.role != "operator" and not _visitor_owns_action(engine, action_id, session.subject):
+        raise ActionNotFoundError("Action not found")
+    return decide(
+        action_id,
+        args_hash,
+        ACTION_DECISION_MAP[decision],
+        session.subject,
+        engine=engine,
+        enqueue_fn=_noop_enqueue,
+    )
+
+
 def _list_ledger_actions_query(engine: Engine, session: AuthSession) -> list[LedgerActionResponse]:
     with engine.connect() as conn:
         if session.role == "operator":
@@ -596,6 +671,74 @@ async def start_ticket_run(
     else:
         response.status_code = 200
     return RunStartResponse(run_id=str(result.run_id), status=result.status)
+
+
+@api_router.post(
+    "/actions/{action_id}/decision",
+    response_model=ActionDecisionResponse,
+)
+async def decide_action(
+    action_id: UUID,
+    body: ActionDecisionRequest,
+    request: Request,
+    response: Response,
+    session: Annotated[AuthSession, Depends(require_session)],
+) -> ActionDecisionResponse:
+    response.headers["Cache-Control"] = "no-store"
+    engine = get_db_engine(request)
+    try:
+        result = await asyncio.to_thread(
+            _decide_action_for_session,
+            engine,
+            session,
+            action_id,
+            body.args_hash,
+            body.decision,
+        )
+    except ActionNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail=ACTION_NOT_FOUND_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    except ArgsHashMismatchError:
+        raise HTTPException(
+            status_code=409,
+            detail=ACTION_HASH_MISMATCH_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    except ActionAlreadyDecidedError:
+        raise HTTPException(
+            status_code=409,
+            detail=ACTION_ALREADY_DECIDED_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    except RunNotWaitingApprovalError:
+        raise HTTPException(
+            status_code=409,
+            detail=RUN_NOT_WAITING_APPROVAL_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    except ActionNotAwaitingApprovalError:
+        raise HTTPException(
+            status_code=409,
+            detail=ACTION_NOT_AWAITING_APPROVAL_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    except InvalidDecisionError:
+        raise HTTPException(
+            status_code=422,
+            detail=INVALID_DECISION_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    except InvalidApproverError:
+        raise HTTPException(
+            status_code=401,
+            detail=AUTH_REQUIRED_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    await try_enqueue_run(result.run_id, redis_url=get_redis_url(request))
+    return ActionDecisionResponse(run_id=str(result.run_id), status="queued")
 
 
 @api_router.get("/runs/{run_id}", response_model=RunDetailResponse)
