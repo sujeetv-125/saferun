@@ -1373,6 +1373,27 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     cfg = _alembic_config()
     assert make_url(os.environ["DATABASE_URL"]) == test_db_url
 
+    command.downgrade(cfg, "0004")
+    with engine.connect() as check_conn:
+        version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        assert version == "0004"
+        owner_col = check_conn.execute(
+            text(
+                """
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'tickets'
+                  AND column_name = 'owner_subject'
+                """
+            )
+        ).scalar()
+        assert owner_col is None
+        owner_idx = check_conn.execute(
+            text("SELECT to_regclass('public.ix_tickets_owner_subject')")
+        )
+        assert owner_idx.scalar() is None
+
     command.downgrade(cfg, "0003")
     with engine.connect() as check_conn:
         version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
@@ -1503,7 +1524,23 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     command.upgrade(cfg, "head")
     with engine.connect() as check_conn:
         version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert version == "0004"
+        assert version == "0005"
+        owner_col = check_conn.execute(
+            text(
+                """
+                SELECT data_type, is_nullable
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'tickets'
+                  AND column_name = 'owner_subject'
+                """
+            )
+        ).one()
+        assert (owner_col.data_type, owner_col.is_nullable) == ("text", "YES")
+        owner_idx = check_conn.execute(
+            text("SELECT to_regclass('public.ix_tickets_owner_subject')")
+        ).scalar()
+        assert owner_idx == "ix_tickets_owner_subject"
         auth_constraints = {
             row[0]: row[1]
             for row in check_conn.execute(

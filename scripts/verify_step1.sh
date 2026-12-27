@@ -178,7 +178,7 @@ check_health "api" "http://127.0.0.1:8000/health" '{"status":"ok","service":"api
 check_health "payments" "http://127.0.0.1:8001/health" '{"status":"ok","service":"payments"}'
 check_postgres "postgres"
 check_postgres "payments-db"
-check_alembic_version "postgres" "0004"
+check_alembic_version "postgres" "0005"
 check_table_exists "postgres" "auth_sessions"
 check_table_exists "postgres" "checkpoint_migrations"
 check_table_exists "postgres" "checkpoints"

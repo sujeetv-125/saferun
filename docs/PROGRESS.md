@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-Step 8A: API authentication, CSRF middleware, session cookies, `hash-password`, and `set_operator_password.sh` (complete; full test suite passed)
+Step 8B-1: Demo tickets, run start, and read endpoints (complete; full test suite passed; no approval endpoints yet)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -204,9 +204,26 @@ Step 8A: API authentication, CSRF middleware, session cookies, `hash-password`, 
   - Created executable `scripts/set_operator_password.sh` (verifies `.env` exists and is gitignored, prompts twice with `read -rs`, pipes password to `docker compose exec -T api python -m saferun.devtools hash-password`, validates output format, replaces or appends `OPERATOR_PASSWORD_HASH` without touching other lines, sets mode `600`, leaves `.env` unchanged on failure, never prints password or hash, recreates `api`)
   - Added `tests/test_auth.py` (37 tests covering login/rotation, wrong password vs unknown user parity + scrypt spy, missing/malformed hashes + warning without value, missing/invalid CSRF on each POST + no CORS, cookie flags with `Secure` on/off, DB hash-only storage + role CHECK, expired session, logged-out replay, random/tampered tokens, demo off `404` and on reuse, `require_operator` on test-only app + production OpenAPI route list, sanitized `422`, secret absence from `caplog`, non-blocking scrypt, `hash-password` round trip & short-password rejection, settings defaults & compose `api`-only isolation, and `scripts/set_operator_password.sh` in an isolated temp repo with stub `docker`)
   - Verified: `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`48 files already formatted`), `uv run pytest -v tests/test_db.py` (`93 passed in 0.84s`), `uv run pytest -v tests/test_auth.py` (`37 passed in 6.56s`), and full `uv run pytest -v` (`396 passed, 5 warnings in 390.44s (0:06:30)`)
+  - Live verification: verified live with Docker Compose (reported by user).
+- Step 8B-1 (demo tickets, run start, and read endpoints; no approval endpoints yet):
+  - Added hand-written migration `alembic/versions/0005_ticket_owner_subject.py` (`revision = "0005"`, `down_revision = "0004"`) adding nullable `tickets.owner_subject` (`text NULL`, where `NULL` means seeded/operator data) and index `ix_tickets_owner_subject`; updated head revision/schema checks in `tests/test_db.py` (`0005 -> 0004` downgrade check, `head == "0005"`, column/index checks) and `scripts/verify_step1.sh`
+  - Extracted shared run creation and Redis enqueue helpers into `src/saferun/runs.py` (`SkippedTicket`, `RunStartResult`, `create_queued_run_on_conn`, `create_runs_for_tickets`, `start_or_get_ticket_run` locking `tickets` row `FOR NO KEY UPDATE` with ownership in SQL and committing before enqueue, `enqueue_runs`, and fast-failing `try_enqueue_run` with `conn_timeout=1`, `conn_retries=0`, `timeout_s=2.0` so Redis outages return `202` quickly and leave recovery to the reconciler)
+  - Updated `src/saferun/devtools.py` to delegate to `saferun.runs` (preserving existing behavior for unowned seeded tickets) so `agent-all` processes only tickets with `owner_subject IS NULL` and skips owned tickets (`reason=owned`)
+  - Updated `src/saferun/api/auth.py`: `require_session` now rejects visitor sessions with `401` when `DEMO_MODE` is false; added `require_demo_mode` (`404` when `DEMO_MODE` is false) and `require_visitor` (`403` for operators)
+  - Created `src/saferun/api/routes.py` and wired it into `src/saferun/api/main.py` (added optional `redis_url: str | None = None` on `create_app()`):
+    - `POST /demo/tickets` (`404` when `DEMO_MODE=false`, visitor only, `extra="forbid"`, fixed scenarios `small_refund` `2000`, `large_refund` `9000`, `replacement` `3000`, single transaction creating synthetic `@example.com` customer + recently delivered order + ticket owned by session subject, `auth_sessions` row locked `FOR NO KEY UPDATE` to enforce cap of 5 per session under concurrency -> `429`, returns `201 {"ticket_id"}`)
+    - `GET /tickets` and `GET /tickets/{ticket_id}` (filtered in SQL by `owner_subject` for visitors, operator sees all; identical `404` for unowned/seeded/missing IDs)
+    - `POST /tickets/{ticket_id}/runs` (returns `202` when newly created and enqueued after commit, or `200` with existing run; `{"run_id", "status"}`; concurrent calls create one run)
+    - `GET /runs/{run_id}` (status, ordered `events` without raw payloads, `actions` with `type`/`amount_cents`/`status`/timestamps, and `pending_approval` with `action_id`, `args_hash`, exact saved `args`)
+    - `GET /ledger` (actions visible to caller, filtered in SQL)
+    - Explicit Pydantic response models throughout (no idempotency keys, lease fields, `result`, or raw event payloads); `Cache-Control: no-store` on all responses; no CORS added
+  - Confirmed `src/payments/main.py` already exposes read endpoints `GET /operations` and `GET /operations/{key}` (plus `GET /health`); left untouched
+  - Updated `tests/test_auth.py` exact OpenAPI route assertion to include the 6 new Step 8B-1 routes
+  - Added `tests/test_demo_api.py` (12 tests covering all 3 scenarios to `completed`/`waiting_approval`/`completed` with FakeLLM, unknown fields/operator rejection, cap of 5 sequential & concurrent, 8 concurrent run starts creating 1 run & 1 refund, ownership isolation & identical `404`s, filtered lists & operator visibility, unauthenticated `401`, missing/invalid CSRF `403`, demo-off blocking creation & old visitor sessions, Redis down refused + hanging TCP returning `202` in `< 4s` with real reconciler recovering both runs, no idempotency keys/lease fields/raw payloads in responses, and `agent-all` skipping owned tickets)
+  - Verified: `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`52 files already formatted`), `uv run pytest -v tests/test_db.py` (`93 passed in 0.88s`), `uv run pytest -v tests/test_auth.py tests/test_demo_api.py` (`49 passed in 20.89s`), and full `uv run pytest -v` (`408 passed, 5 warnings in 402.82s (0:06:42)`)
 
 ## Open items
-- Step 8: 8A (authentication) complete — **deployment must set `COOKIE_SECURE=true`** (compose defaults to `false` for local HTTP). Still open: 8B/8C (API run/ticket/approval/ledger routes supplying `decided_by` from session, SSE with reconnect) and 8D (rate limits, including **login rate limiting**).
+- Step 8: 8A (authentication, verified live with Docker Compose) and 8B-1 (demo tickets, run start, read endpoints) complete — **deployment must set `COOKIE_SECURE=true`** (compose defaults to `false` for local HTTP). Still open: 8B-2/8C (approval API routes supplying `decided_by` from session, SSE with reconnect) and 8D (rate limits, including **login rate limiting**).
 - Step 9: Demo timeouts — ARQ's `in_progress_timeout_s` recovery is `70s` at the default `JOB_TIMEOUT_SECONDS=60`; tune/document demo timeouts for the live crash demo UI.
 - Step 10: Measure intent accuracy — in the live Gemini `agent-all` run, Gemini returned `no_action` for 2 tickets, unlike the fake run.
 
@@ -231,7 +248,7 @@ Step 8A: API authentication, CSRF middleware, session cookies, `hash-password`, 
 - Used `async def` handlers with `await asyncio.sleep(...)` and `run_in_threadpool` (with `pool_size=20, max_overflow=20` on `payments` engine) so delays neither block the event loop nor hold a database transaction open, while 20 concurrent requests hit PostgreSQL genuinely in parallel.
 
 ## Unverified points
-- `api` reads `DATABASE_URL` and the auth settings (including reused `DEMO_MODE`) for `/auth/*`, but does not yet read `REDIS_URL`; `migrate`, `seed`, `payments-migrate`, and `payments` read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`. Live Docker Compose verification of `/auth/*` and `scripts/set_operator_password.sh` against the rebuilt `api` container has not yet been run (verified via `tests/test_auth.py` with PostgreSQL and a stubbed `docker` wrapper).
+- `api` reads `DATABASE_URL`, `REDIS_URL`, and the auth settings (including reused `DEMO_MODE`); Step 8A (`/auth/*` and `scripts/set_operator_password.sh`) was verified live with Docker Compose by the user, while Step 8B-1 (`/demo/tickets`, `/tickets`, `/tickets/{id}/runs`, `/runs/{id}`, `/ledger`) has been verified via pytest against PostgreSQL, Redis, payments, and ARQ worker subprocesses (not yet re-run live in Docker Compose). `migrate`, `seed`, `payments-migrate`, and `payments` read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`.
 - `FAULTS_ENABLED=true` inside the Docker Compose `payments` container was not toggled live (tested in pytest with `create_app(..., faults_enabled=True)` and a real `uvicorn` subprocess); `verify_step1.sh` verified the default `FAULTS_ENABLED=false` returns `404`.
 - URL-encoding of special characters in DB passwords inside `DATABASE_URL` was not tested (local `.env` uses hex passwords; CI `test` job uses `postgres`).
 - Could not directly confirm whether `arq-docs.helpmanual.io` matches ARQ `0.28.0` verbatim versus an earlier version (runtime behavior was verified against the installed `arq==0.28.0` source code instead).

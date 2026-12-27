@@ -9,9 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TextIO
 
-from arq.connections import create_pool
 from sqlalchemy import Engine, text
-from sqlalchemy.exc import IntegrityError
 
 from saferun.approvals import ApprovalError, decide
 from saferun.db import make_engine
@@ -26,6 +24,7 @@ from saferun.llm import (
     get_llm_provider,
     parse_llm_proposal,
 )
+from saferun.runs import SkippedTicket, create_runs_for_tickets, enqueue_runs
 from saferun.seed import (
     ORDER_ALICE_2000,
     ORDER_ALICE_5001,
@@ -41,7 +40,6 @@ from saferun.seed import (
     TICKET_DAVE_CAP_3,
     TICKET_DAVE_CAP_4,
 )
-from saferun.worker import enqueue_run, get_redis_settings
 
 SEEDED_TICKET_IDS: tuple[uuid.UUID, ...] = (
     TICKET_ALICE_2000,
@@ -144,13 +142,6 @@ def create_scenario_run(engine: Engine, scenario_name: str) -> uuid.UUID:
 
 
 @dataclass(frozen=True)
-class SkippedTicket:
-    ticket_id: uuid.UUID
-    run_id: uuid.UUID | None
-    status: str | None
-
-
-@dataclass(frozen=True)
 class PendingApproval:
     action_id: uuid.UUID
     args_hash: str
@@ -163,78 +154,8 @@ class PendingApproval:
 def create_agent_runs_for_seeded_tickets_with_skipped(
     engine: Engine,
 ) -> tuple[list[uuid.UUID], list[SkippedTicket]]:
-    """Create queued agent runs for seeded tickets, skipping those with an active run."""
-    run_ids: list[uuid.UUID] = []
-    skipped: list[SkippedTicket] = []
-    with engine.begin() as conn:
-        for ticket_id in SEEDED_TICKET_IDS:
-            exists = conn.execute(
-                text("SELECT 1 FROM tickets WHERE id = :ticket_id"),
-                {"ticket_id": ticket_id},
-            ).fetchone()
-            if exists is None:
-                raise RuntimeError(
-                    f"Seeded ticket {ticket_id} not found. Run `python -m saferun.seed` first."
-                )
-            active = conn.execute(
-                text(
-                    """
-                    SELECT id, status
-                    FROM runs
-                    WHERE ticket_id = :ticket_id
-                      AND status IN ('queued', 'running', 'waiting_approval')
-                    LIMIT 1
-                    """
-                ),
-                {"ticket_id": ticket_id},
-            ).fetchone()
-            if active is not None:
-                skipped.append(
-                    SkippedTicket(
-                        ticket_id=ticket_id,
-                        run_id=active.id,
-                        status=active.status,
-                    )
-                )
-                continue
-            run_id = uuid.uuid4()
-            try:
-                with conn.begin_nested():
-                    conn.execute(
-                        text(
-                            """
-                            INSERT INTO runs (id, ticket_id, status)
-                            VALUES (:id, :ticket_id, 'queued')
-                            """
-                        ),
-                        {"id": run_id, "ticket_id": ticket_id},
-                    )
-            except IntegrityError as exc:
-                cname = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-                if cname == "uq_runs_active_ticket":
-                    raced = conn.execute(
-                        text(
-                            """
-                            SELECT id, status
-                            FROM runs
-                            WHERE ticket_id = :ticket_id
-                              AND status IN ('queued', 'running', 'waiting_approval')
-                            LIMIT 1
-                            """
-                        ),
-                        {"ticket_id": ticket_id},
-                    ).fetchone()
-                    skipped.append(
-                        SkippedTicket(
-                            ticket_id=ticket_id,
-                            run_id=raced.id if raced is not None else None,
-                            status=raced.status if raced is not None else None,
-                        )
-                    )
-                    continue
-                raise
-            run_ids.append(run_id)
-    return run_ids, skipped
+    """Create queued agent runs for unowned seeded tickets, skipping owned or active ones."""
+    return create_runs_for_tickets(engine, SEEDED_TICKET_IDS, unowned_only=True)
 
 
 def create_agent_runs_for_seeded_tickets(engine: Engine) -> list[uuid.UUID]:
@@ -282,14 +203,7 @@ async def _enqueue(run_id: uuid.UUID, redis_url: str | None = None) -> None:
 
 
 async def _enqueue_many(run_ids: tuple[uuid.UUID, ...], redis_url: str | None = None) -> None:
-    redis = await create_pool(get_redis_settings(redis_url))
-    try:
-        for run_id in run_ids:
-            job = await enqueue_run(redis, run_id)
-            if job is None:
-                raise RuntimeError(f"Run {run_id} is already queued in Redis")
-    finally:
-        await redis.aclose()
+    await enqueue_runs(run_ids, redis_url=redis_url, raise_if_already_queued=True)
 
 
 def run_agent_all() -> tuple[list[uuid.UUID], list[SkippedTicket]]:
@@ -462,10 +376,13 @@ def main(argv: list[str] | None = None) -> None:
         for run_id in run_ids:
             print(run_id)
         for item in skipped:
-            print(
-                f"skipped ticket_id={item.ticket_id} "
-                f"active_run_id={item.run_id} status={item.status}"
-            )
+            if item.run_id is None:
+                print(f"skipped ticket_id={item.ticket_id} reason=owned")
+            else:
+                print(
+                    f"skipped ticket_id={item.ticket_id} "
+                    f"active_run_id={item.run_id} status={item.status}"
+                )
         return
 
     run_id = run_scenario(parsed.command)

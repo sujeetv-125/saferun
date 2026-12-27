@@ -583,9 +583,21 @@ def test_require_operator_rejects_visitor_on_test_only_app(
     def operator_only(session: AuthSession = Depends(require_operator)) -> dict[str, str]:  # noqa: B008
         return {"subject": session.subject, "role": session.role}
 
-    # Production app must expose only /health and the four /auth routes.
+    # Production app must expose only /health, the four /auth routes, and Step 8B-1 routes.
     prod_paths = set(prod_app.openapi()["paths"].keys())
-    assert prod_paths == {"/health", "/auth/login", "/auth/demo", "/auth/me", "/auth/logout"}
+    assert prod_paths == {
+        "/health",
+        "/auth/login",
+        "/auth/demo",
+        "/auth/me",
+        "/auth/logout",
+        "/demo/tickets",
+        "/tickets",
+        "/tickets/{ticket_id}",
+        "/tickets/{ticket_id}/runs",
+        "/runs/{run_id}",
+        "/ledger",
+    }
 
     anon = TestClient(test_app)
     assert anon.get("/_test/operator-only").status_code == 401

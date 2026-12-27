@@ -46,6 +46,7 @@ DEFAULT_VISITOR_SESSION_SECONDS = 3600
 INVALID_CREDENTIALS_DETAIL = "Invalid credentials"
 AUTH_REQUIRED_DETAIL = "Authentication required"
 OPERATOR_REQUIRED_DETAIL = "Operator role required"
+VISITOR_REQUIRED_DETAIL = "Visitor role required"
 CSRF_INVALID_DETAIL = "Missing or invalid CSRF header"
 
 Role = Literal["operator", "visitor"]
@@ -351,7 +352,15 @@ async def require_session(request: Request) -> AuthSession:
     session = await asyncio.to_thread(get_active_session, engine, raw_token)
     if session is None:
         raise HTTPException(status_code=401, detail=AUTH_REQUIRED_DETAIL)
+    if session.role == "visitor" and not get_auth_settings(request).demo_mode:
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_DETAIL)
     return session
+
+
+async def require_demo_mode(request: Request) -> None:
+    """Return 404 when DEMO_MODE is disabled."""
+    if not get_auth_settings(request).demo_mode:
+        raise HTTPException(status_code=404, detail="Not found")
 
 
 async def require_operator(
@@ -360,6 +369,15 @@ async def require_operator(
     """Require an authenticated operator session (403 for visitors)."""
     if session.role != "operator":
         raise HTTPException(status_code=403, detail=OPERATOR_REQUIRED_DETAIL)
+    return session
+
+
+async def require_visitor(
+    session: Annotated[AuthSession, Depends(require_session)],
+) -> AuthSession:
+    """Require an authenticated visitor session (403 for operators)."""
+    if session.role != "visitor":
+        raise HTTPException(status_code=403, detail=VISITOR_REQUIRED_DETAIL)
     return session
 
 

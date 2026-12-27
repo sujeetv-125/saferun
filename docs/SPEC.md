@@ -84,3 +84,10 @@ All rules are enforced in code and/or database constraints, never only in prompt
 - Operator may view and decide everything. A visitor may view and decide only runs that visitor started.
 - Approval decided_by always comes from the server-side session, never from request data.
 - Sessions use an HttpOnly cookie. Every state-changing request needs a CSRF header.
+
+## Demo data and runs
+- A visitor gets private synthetic customer, order and ticket copies from fixed scenarios. No free-text input.
+- At most 5 demo tickets per visitor session.
+- Visitors see only their own data. Anything else returns 404.
+- The API starts at most one run per ticket. Starting again returns that run.
+- Visitor sessions are rejected when demo mode is off.
