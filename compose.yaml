@@ -74,6 +74,7 @@ services:
       SSE_STREAMS_GLOBAL: ${SSE_STREAMS_GLOBAL:-50}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-saferun}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-saferun}
       REDIS_URL: redis://redis:6379/0
+      PAYMENTS_URL: http://payments:8001
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -147,6 +148,8 @@ services:
       LEASE_TTL_SECONDS: ${LEASE_TTL_SECONDS:-30}
       HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-10}
       JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS:-60}
+      RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-15}
+      RECONCILE_STALE_SECONDS: ${RECONCILE_STALE_SECONDS:-60}
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}

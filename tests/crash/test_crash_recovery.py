@@ -229,7 +229,7 @@ def test_external_sigkill_during_delay_after_commit(
         redis_url=redis_url,
         lease_ttl_s=3.0,
         http_timeout_s=2.5,
-        job_timeout_s=4.0,
+        job_timeout_s=6.0,
         crash_point=None,
         wait_for_health=True,
     )
@@ -258,7 +258,7 @@ def test_external_sigkill_during_delay_after_commit(
             redis_url=redis_url,
             lease_ttl_s=3.0,
             http_timeout_s=2.5,
-            job_timeout_s=4.0,
+            job_timeout_s=6.0,
             crash_point=None,
             wait_for_health=False,
         )

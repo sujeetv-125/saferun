@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-Step 8D: Public demo protection — limits and crash button (complete; full test suite passed; not yet verified live in Docker Compose)
+Step 9: React screen, payments lookup endpoint, static serving, and demo recovery timers (complete; full Python and frontend suites passed)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -267,10 +267,33 @@ Step 8D: Public demo protection — limits and crash button (complete; full test
     - Added `tests/test_demo_crash.py` (6 tests: real worker `os._exit(1)` and restart completing with 1 refund + 1 email + same idempotency key + no second crash, reject after arming never crashes, auth/CSRF/demo-off/identical-`404`/wrong-status-`409`/concurrent-arming/write-limit, global cooldown sequential + concurrent behind barrier + post-60s expiry, unowned run/`DEMO_MODE=false` worker/stale lease never crash, and compose `restart`/`DEMO_MODE` check)
   - Verified: `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`60 files already formatted`), and full `uv run pytest -v` (`455 passed, 5 warnings in 502.29s (0:08:22)`)
   - Left `policy.py`, `approvals.py`, `ledger.py`, `leases.py`, `checkpoints.py`, `reconciler.py`, `crashpoints.py`, `payments`, existing migrations `0001`–`0005`, `pyproject.toml`, `uv.lock`, and `SPEC.md` untouched
+  - Live verification (reported by user): 8D/8E verified live in Docker Compose (crash recovery ~75 s with default timers).
+- Step 9 (React single-screen app, `GET /runs/{run_id}/payments`, multi-stage serving, demo recovery timers, CI frontend job):
+  - **Part A (`frontend/` app and live timeline)**:
+    - Created `frontend/` with Vite (`8.4.6`), React (`19.3.1`), TypeScript (`6.0.3`, strict — `typescript@7.1.2` exists on npm, pinned to `6.0.3` for `typescript-eslint@8.77.0` peer `<6.1.0`), Tailwind CSS v4 (`4.3.5` + `@tailwindcss/vite`), ESLint (`10.17.0` + `typescript-eslint@8.77.0` + `eslint-plugin-react-hooks@7.1.1` + `eslint-plugin-react-refresh@0.5.8`), Vitest (`5.1.2`), `jsdom` (`31.3.0`), `@testing-library/react` (`16.3.3`), `@testing-library/jest-dom` (`8.0.0`), and `@testing-library/user-event` (`14.6.15`); generated `frontend/package-lock.json` (`0 vulnerabilities`). No router, state library, or UI kit.
+    - Implemented `src/types.ts`, `src/labels.ts`, `src/api.ts` (sends `X-SafeRun-CSRF: 1` on every POST, `credentials: "same-origin"`, zero web storage, no automatic POST retries, readable `429` with `Retry-After`, `503`, `409`), `src/useRunStream.ts` (`EventSource` dedup by `id`, resets on run change, closes on `end`, refetches run/payments/ledger on events/status/end, shows `reconnecting` during drops, probes permanent close for `401`/`404`/`429` + `Retry-After` and offers retry), and `src/App.tsx` (auth card with demo-off explanation, operator login, logout, visitor-only 3 demo scenario buttons, ticket list rendering all ticket text as text with zero `dangerouslySetInnerHTML`, run status and plain-English timeline).
+    - Configured Vite dev proxy in `frontend/vite.config.ts` targeting `http://127.0.0.1:8000` (no CORS).
+    - Added npm scripts `typecheck`, `lint`, `test` (`vitest run`), and `build`.
+  - **Part B (approval, ledgers, crash UI, `GET /runs/{run_id}/payments`, serving)**:
+    - Created `src/saferun/api/payments_client.py` and added `GET /runs/{run_id}/payments` in `src/saferun/api/routes.py` with identical session, ownership, and `404` as `GET /runs/{run_id}`; reads only each saved action's `idempotency_key` via `GET /operations/{key}` (never `GET /operations`), returns only `{type, amount_cents, status, created_at}`, and fails fast with `503` when payments is unconfigured, down, slow, or erroring.
+    - Added `PAYMENTS_URL: http://payments:8001` to `api.environment` in `compose.yaml`.
+    - Updated `src/saferun/api/main.py` to serve `frontend/dist/index.html` on `GET /` and mount `/assets` (no catch-all route, so unknown API paths still return JSON `404`; no CORS).
+    - Updated `Dockerfile` to a multi-stage build (`node:24-slim` building `frontend/dist` -> `python:3.12-slim` runtime) and excluded `frontend/node_modules` and `frontend/dist` in `.dockerignore`.
+    - Added approval panel (exact saved `args`, amount, displayed `args_hash`, buttons disabled while sending, `409` reloads and requires a new click), action ledger (`GET /ledger`), payment service records (`503` shows "unavailable", never "no payments"), and visitor crash demo panel (button while `waiting_approval`, real-event-driven armed/fired/recovering/skipped text) in `frontend/src/App.tsx`.
+    - Updated `tests/test_auth.py` exact OpenAPI route set assertion to add `"/runs/{run_id}/payments"`; added `tests/test_payments_api.py` (4 tests) and expanded `frontend/src/App.test.tsx` (8 tests).
+  - **Part C (recovery time, startup validation, `scripts/demo_up.sh`, CI)**:
+    - Audited installed `arq==0.28.0` (`arq/worker.py:204,207,276-277,365,450-476,599,682-727`) and SafeRun timers: default `JOB_TIMEOUT_SECONDS=60` -> `arq:in-progress` TTL `70s`, `LEASE_TTL_SECONDS=30` (renew `10s`), `HTTP_TIMEOUT_SECONDS=10`, `LLM_TIMEOUT_SECONDS=15`, `RECONCILE_INTERVAL_SECONDS=15`, `RECONCILE_STALE_SECONDS=60`, `poll_delay_s=0.5`.
+    - Added `RECONCILE_INTERVAL_SECONDS` (default `15`) and `RECONCILE_STALE_SECONDS` (default `60`) to `worker.environment` in `compose.yaml`.
+    - Added `validate_worker_timers()` in `src/saferun/worker.py` (called in `startup()`) rejecting `HTTP_TIMEOUT_SECONDS >= LEASE_TTL_SECONDS`, `LEASE_TTL_SECONDS >= JOB_TIMEOUT_SECONDS`, `JOB_TIMEOUT_SECONDS <= 2 * HTTP_TIMEOUT_SECONDS`, and (when `LLM_PROVIDER=gemini`) `JOB_TIMEOUT_SECONDS <= LLM_TIMEOUT_SECONDS + 2 * HTTP_TIMEOUT_SECONDS`, plus invalid reconciler floats.
+    - Created executable `scripts/demo_up.sh` starting Compose with `DEMO_MODE=true`, `LLM_PROVIDER=fake`, `LEASE_TTL_SECONDS=6`, `HTTP_TIMEOUT_SECONDS=3`, `JOB_TIMEOUT_SECONDS=12`, `RECONCILE_INTERVAL_SECONDS=3`, `RECONCILE_STALE_SECONDS=6` (`in_progress_timeout_s = 22s`, targeting `< 30s` recovery) without editing `.env`.
+    - Added `tests/test_recovery_timers.py` (3 tests, including real worker subprocess crash recovery measured at **22.43s**).
+    - Added `frontend` job to `.github/workflows/ci.yml` (`actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0`, Node 24, `npm ci`, `typecheck`, `lint`, `test`, `build`).
+    - Updated `tests/crash/test_crash_recovery.py` (`test_external_sigkill_during_delay_after_commit`): raised `job_timeout_s` from `4.0` to `6.0` on both workers so `2 * http_timeout_s (5.0) < job_timeout_s (6.0)` satisfies startup validation (no assertions changed).
+    - Verified: `uv run ruff format --check .` (`63 files already formatted`), `uv run ruff check .` (`All checks passed!`), `npm --prefix frontend run typecheck`, `lint`, `test` (`8 passed`), `build` (`144ms`), and full `uv run pytest -v` (`462 passed, 5 warnings in 532.80s (0:08:52)`).
 
 ## Open items
-- Step 8: 8A (authentication, verified live with Docker Compose), 8B-1 (demo tickets, run start, read endpoints, verified live), 8B-2 (HTTP approve/reject endpoint, verified live), and 8C (SSE stream of run events with reconnect, verified live) complete; 8D (limits and crash button) complete and passing full test suite, not yet verified live in Docker Compose — **deployment must set `COOKIE_SECURE=true`** (compose defaults to `false` for local HTTP).
-- Step 9: Demo timeouts — ARQ's `in_progress_timeout_s` recovery is `70s` at the default `JOB_TIMEOUT_SECONDS=60`; tune/document demo timeouts for the live crash demo UI.
+- Step 8: 8A, 8B-1, 8B-2, 8C, and 8D/8E all complete and verified live in Docker Compose (default crash recovery ~75 s) — **deployment must set `COOKIE_SECURE=true`** (compose defaults to `false` for local HTTP).
+- Step 9: Complete (demo recovery measured at 22.43 s in real-worker subprocess test with `JOB_TIMEOUT_SECONDS=12`, `LEASE_TTL_SECONDS=6`, `HTTP_TIMEOUT_SECONDS=3`, `RECONCILE_INTERVAL_SECONDS=3`, `RECONCILE_STALE_SECONDS=6`). Live `scripts/demo_up.sh` Docker Compose run and multi-stage image build not yet run interactively here.
 - Step 10: Measure intent accuracy — in the live Gemini `agent-all` run, Gemini returned `no_action` for 2 tickets, unlike the fake run. **Deployment must configure trusted proxy headers for client IP** (the app intentionally reads `request.client.host` only and never reads `X-Forwarded-For`).
 
 ## Image tags
@@ -309,6 +332,8 @@ Step 8D: Public demo protection — limits and crash button (complete; full test
 - Gemini free-tier rate limits for `gemini-3.5-flash-lite`: user checked their AI Studio dashboard and saw **15 RPM, 250K TPM, 500 RPD** (specific to their project; no official static numeric table verified).
 - Gemini free-tier data-use terms (unpaid services product/model improvement and human review, plus EEA/CH/UK exceptions): **from search summaries, NOT VERIFIED** verbatim from opened `ai.google.dev/gemini-api/terms`.
 - Latest `google-genai` version on PyPI beyond `3.12.0`: resolved and locked to `3.12.0` by `uv add google-genai` on 2026-12-27.
+- Frontend official docs setup guidance (Vite, Tailwind v4 `@tailwindcss/vite`, Vitest, React Testing Library, ESLint flat config): package versions were verified directly via `npm view` and `npm install` on 2026-12-28 (`vite@8.4.6`, `react@19.3.1`, `tailwindcss@4.3.5`, `typescript@6.0.3` pinned below `7.1.2` for `typescript-eslint@8.77.0` peer range `<6.1.0`, `vitest@5.1.2`, `jsdom@31.3.0`, `@testing-library/react@16.3.3`, `@testing-library/jest-dom@8.0.0`, `@testing-library/user-event@14.6.15`), while upstream docs web pages themselves were **from search summaries, NOT VERIFIED** verbatim.
+- `scripts/demo_up.sh` and multi-stage `Dockerfile` (`node:24-slim` -> `python:3.12-slim`) were not executed against Docker daemon during Step 9 (CI `compose` job will exercise the full build).
 
 ## Known issues / problems
 - `uv run pytest -v` emits a `StarletteDeprecationWarning` from `fastapi/testclient.py:1`: `Using \`httpx\` with \`starlette.testclient\` is deprecated; install \`httpx2\` instead.`

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,6 +26,13 @@ from saferun.api.auth import (
     require_visitor,
 )
 from saferun.api.passwords import hash_session_token
+from saferun.api.payments_client import (
+    DEFAULT_PAYMENTS_TIMEOUT_SECONDS,
+    PAYMENTS_UNAVAILABLE_DETAIL,
+    PaymentRecordResponse,
+    PaymentServiceUnavailableError,
+    fetch_run_payments,
+)
 from saferun.api.ratelimit import (
     SlotReleasingStreamingResponse,
     enforce_write_rate_limit,
@@ -200,6 +208,20 @@ class SessionGoneError(Exception):
 
 def get_redis_url(request: Request) -> str | None:
     return getattr(request.app.state, "redis_url", None)
+
+
+def get_payments_url(request: Request) -> str | None:
+    pinned = getattr(request.app.state, "payments_url", None)
+    if pinned is not None:
+        return str(pinned)
+    return os.environ.get("PAYMENTS_URL")
+
+
+def get_payments_timeout_s(request: Request) -> float:
+    pinned = getattr(request.app.state, "payments_timeout_s", None)
+    if pinned is not None:
+        return float(pinned)
+    return DEFAULT_PAYMENTS_TIMEOUT_SECONDS
 
 
 def _create_demo_ticket_tx(engine: Engine, owner_subject: str, scenario: DemoScenarioName) -> UUID:
@@ -829,6 +851,76 @@ async def get_run_detail(
             headers={"Cache-Control": "no-store"},
         )
     return run_detail
+
+
+def _get_run_action_keys_query(
+    engine: Engine,
+    session: AuthSession,
+    run_id: UUID,
+) -> list[str] | None:
+    with engine.connect() as conn:
+        if session.role == "operator":
+            run_row = conn.execute(
+                text("SELECT r.id FROM runs r WHERE r.id = :run_id"),
+                {"run_id": run_id},
+            ).fetchone()
+        else:
+            run_row = conn.execute(
+                text(
+                    """
+                    SELECT r.id
+                    FROM runs r
+                    JOIN tickets t ON t.id = r.ticket_id
+                    WHERE r.id = :run_id
+                      AND t.owner_subject = :owner_subject
+                    """
+                ),
+                {"run_id": run_id, "owner_subject": session.subject},
+            ).fetchone()
+        if run_row is None:
+            return None
+        rows = conn.execute(
+            text(
+                """
+                SELECT idempotency_key
+                FROM actions
+                WHERE run_id = :run_id
+                ORDER BY created_at ASC, id ASC
+                """
+            ),
+            {"run_id": run_id},
+        ).all()
+    return [str(row.idempotency_key) for row in rows]
+
+
+@api_router.get("/runs/{run_id}/payments", response_model=list[PaymentRecordResponse])
+async def get_run_payments(
+    run_id: UUID,
+    request: Request,
+    response: Response,
+    session: Annotated[AuthSession, Depends(require_session)],
+) -> list[PaymentRecordResponse]:
+    response.headers["Cache-Control"] = "no-store"
+    engine = get_db_engine(request)
+    keys = await asyncio.to_thread(_get_run_action_keys_query, engine, session, run_id)
+    if keys is None:
+        raise HTTPException(
+            status_code=404,
+            detail=RUN_NOT_FOUND_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        return await fetch_run_payments(
+            get_payments_url(request),
+            keys,
+            timeout_s=get_payments_timeout_s(request),
+        )
+    except PaymentServiceUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail=PAYMENTS_UNAVAILABLE_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
 
 
 @api_router.get("/runs/{run_id}/events")

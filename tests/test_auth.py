@@ -608,6 +608,7 @@ def test_require_operator_rejects_visitor_on_test_only_app(
         "/runs/{run_id}",
         "/runs/{run_id}/crash",
         "/runs/{run_id}/events",
+        "/runs/{run_id}/payments",
         "/ledger",
     }
 

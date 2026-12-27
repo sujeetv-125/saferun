@@ -12,8 +12,13 @@ from arq.worker import Retry, func
 
 from saferun.agent import plan_run
 from saferun.db import make_engine
-from saferun.executor import DEFAULT_LEASE_TTL_SECONDS, _parse_positive_float, process_run
-from saferun.llm import get_llm_provider
+from saferun.executor import (
+    DEFAULT_LEASE_TTL_SECONDS,
+    _parse_positive_float,
+    get_timeouts,
+    process_run,
+)
+from saferun.llm import DEFAULT_LLM_PROVIDER, get_llm_config, get_llm_provider
 
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_JOB_TIMEOUT_SECONDS = 60.0
@@ -57,6 +62,64 @@ def get_job_timeout_seconds(
     return job_timeout
 
 
+def validate_worker_timers(
+    *,
+    lease_ttl_s: float | None = None,
+    http_timeout_s: float | None = None,
+    job_timeout_s: float | None = None,
+    llm_provider: str | None = None,
+    llm_timeout_s: float | None = None,
+    reconcile_stale_s: float | None = None,
+    reconcile_interval_s: float | None = None,
+) -> tuple[float, float, float, float, float]:
+    """Validate worker timer combinations and refuse unsafe configurations."""
+    ttl, http_timeout, _renew_interval = get_timeouts(
+        lease_ttl_s=lease_ttl_s,
+        http_timeout_s=http_timeout_s,
+    )
+    job_timeout = get_job_timeout_seconds(
+        job_timeout_s=job_timeout_s,
+        lease_ttl_s=ttl,
+    )
+    payment_budget = 2.0 * http_timeout
+    if job_timeout <= payment_budget:
+        raise ValueError(
+            f"JOB_TIMEOUT_SECONDS ({job_timeout}) must be longer than "
+            f"2 * HTTP_TIMEOUT_SECONDS ({payment_budget})"
+        )
+
+    provider = (
+        os.environ.get("LLM_PROVIDER", DEFAULT_LLM_PROVIDER)
+        if llm_provider is None
+        else llm_provider
+    ).strip()
+    if provider == "gemini":
+        effective_llm_timeout = (
+            get_llm_config(provider="gemini", job_timeout_s=job_timeout).timeout_s
+            if llm_timeout_s is None
+            else float(llm_timeout_s)
+        )
+        if not math.isfinite(effective_llm_timeout) or effective_llm_timeout <= 0:
+            raise ValueError(
+                f"LLM_TIMEOUT_SECONDS must be finite and positive, got {effective_llm_timeout!r}"
+            )
+        worst_case_job = effective_llm_timeout + payment_budget
+        if job_timeout <= worst_case_job:
+            raise ValueError(
+                f"JOB_TIMEOUT_SECONDS ({job_timeout}) must be longer than "
+                f"LLM_TIMEOUT_SECONDS ({effective_llm_timeout}) + "
+                f"2 * HTTP_TIMEOUT_SECONDS ({payment_budget}) = {worst_case_job}"
+            )
+
+    from saferun.reconciler import get_reconcile_config
+
+    stale_s, interval_s = get_reconcile_config(
+        stale_seconds=reconcile_stale_s,
+        interval_seconds=reconcile_interval_s,
+    )
+    return ttl, http_timeout, job_timeout, stale_s, interval_s
+
+
 def job_id_for_run(run_id: UUID) -> str:
     return f"run:{run_id}"
 
@@ -91,6 +154,7 @@ async def startup(ctx: dict[str, Any]) -> None:
             job_timeout_s=get_job_timeout_seconds(),
         )
         ctx["_owns_llm"] = True
+    validate_worker_timers()
     if "engine" not in ctx:
         ctx["engine"] = await asyncio.to_thread(make_engine)
         ctx["_owns_engine"] = True

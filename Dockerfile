@@ -1,3 +1,13 @@
+FROM node:24-slim AS frontend-build
+
+WORKDIR /frontend
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.14 /uv /uvx /bin/
@@ -19,6 +29,7 @@ COPY alembic.ini ./
 COPY alembic ./alembic
 COPY alembic_payments.ini ./
 COPY alembic_payments ./alembic_payments
+COPY --from=frontend-build /frontend/dist ./frontend/dist
 RUN uv sync --frozen --no-dev
 
 RUN groupadd --system app \
