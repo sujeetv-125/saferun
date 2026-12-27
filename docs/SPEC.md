@@ -78,3 +78,9 @@ All rules are enforced in code and/or database constraints, never only in prompt
 - Never delete, skip or weaken a test to make it pass.
 - No secrets in Git.
 - Only report benchmark numbers that were actually measured.
+
+## Authentication
+- Two roles: operator (password login) and visitor (anonymous, demo mode only).
+- Operator may view and decide everything. A visitor may view and decide only runs that visitor started.
+- Approval decided_by always comes from the server-side session, never from request data.
+- Sessions use an HttpOnly cookie. Every state-changing request needs a CSRF header.

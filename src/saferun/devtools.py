@@ -1,11 +1,13 @@
 import argparse
 import asyncio
+import getpass
 import json
 import sys
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TextIO
 
 from arq.connections import create_pool
 from sqlalchemy import Engine, text
@@ -360,12 +362,39 @@ def run_llm_check(*, llm: LLMClient | None = None) -> dict[str, Any]:
                 close_fn()
 
 
+def read_password_for_hash(
+    *,
+    isatty: bool | None = None,
+    stdin: TextIO | None = None,
+    getpass_fn: Callable[[str], str] = getpass.getpass,
+) -> str:
+    """Read a password from a TTY via getpass or from piped stdin."""
+    stream = sys.stdin if stdin is None else stdin
+    use_tty = stream.isatty() if isatty is None else isatty
+    if use_tty:
+        return getpass_fn("Password: ")
+    raw = stream.read()
+    if raw.endswith("\r\n"):
+        return raw[:-2]
+    if raw.endswith("\n"):
+        return raw[:-1]
+    return raw
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="SafeRun developer tools.")
     parser.add_argument(
         "command",
         choices=sorted(
-            [*SCENARIOS.keys(), "agent-all", "pending", "approve", "reject", "llm-check"]
+            [
+                *SCENARIOS.keys(),
+                "agent-all",
+                "pending",
+                "approve",
+                "reject",
+                "llm-check",
+                "hash-password",
+            ]
         ),
     )
     parser.add_argument("args", nargs="*")
@@ -394,6 +423,17 @@ def main(argv: list[str] | None = None) -> None:
 
     if parsed.args:
         parser.error(f"{parsed.command} takes no extra arguments")
+
+    if parsed.command == "hash-password":
+        from saferun.api.passwords import PasswordTooShortError, hash_password
+
+        password = read_password_for_hash()
+        try:
+            print(hash_password(password))
+        except PasswordTooShortError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
+        return
 
     if parsed.command == "llm-check":
         try:

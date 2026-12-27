@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-Step 7 part 2: Optional Gemini LLM provider, bounded retries, `llm-check`, and `demo_reset.sh` (complete; mocked tests and user-run live verification passed)
+Step 8A: API authentication, CSRF middleware, session cookies, `hash-password`, and `set_operator_password.sh` (complete; full test suite passed)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -189,9 +189,24 @@ Step 7 part 2: Optional Gemini LLM provider, bounded retries, `llm-check`, and `
     - Real Gemini `agent-all`, 11 tickets: 6 `completed`, 3 `waiting_approval`, 2 `rejected`. Events: `plan.saved` 7, `plan.no_action` 2, `plan.rejected` 2, `plan.llm_unavailable` 2. Operations: 4 refunds (sum 15000, max 5000), 6 emails, no order actioned twice. The real key appeared 0 times in worker logs.
     - Invalid key: 11 `failed`, 11 `plan.llm_auth_error`, 0 operations.
     - `scripts/demo_reset.sh` ran successfully.
+- Step 8A (API authentication only; no rate limits or run/SSE endpoints):
+  - Added hand-written migration `alembic/versions/0004_auth_sessions.py` (`revision = "0004"`, `down_revision = "0003"`) creating `auth_sessions` (`token_hash` PK storing SHA-256 hex digest only, `subject`, `role` with `ck_auth_sessions_role` CHECK in `('operator', 'visitor')`, `created_at`, `expires_at`); updated head revision checks in `tests/test_db.py` (`0003 -> 0004`, downgrade check to `0003`, table/constraint checks) and `scripts/verify_step1.sh`
+  - Created `src/saferun/api/passwords.py` using Python stdlib only (`secrets.token_urlsafe(32)`, `hashlib.scrypt` with `n=2**14, r=8, p=1`, random 16-byte salt, 32-byte digest, `hmac.compare_digest`, `scrypt:n:r:p:salt_b64:hash_b64` format with no `$`, strict parser with memory/parameter bounds, precomputed dummy hash, SHA-256 token hashing)
+  - Created `src/saferun/api/auth.py` and wired `create_app()` in `src/saferun/api/main.py`:
+    - Settings via `load_auth_settings()`: `OPERATOR_USERNAME` (`"operator"`), `OPERATOR_PASSWORD_HASH` (no default), reused existing `DEMO_MODE` (`false`), `COOKIE_SECURE` (`true` in code; `false` default in `compose.yaml` for local HTTP — **deployment must set `COOKIE_SECURE=true`**), `OPERATOR_SESSION_SECONDS` (`28800`), `VISITOR_SESSION_SECONDS` (`3600`)
+    - Pure ASGI `CSRFMiddleware` enforcing `X-SafeRun-CSRF: 1` (single exact header) on every `POST`, else `403`; no CORS enabled
+    - `SanitizedValidationRoute` stripping `input`, `ctx`, and `url` from FastAPI `422` responses on auth routes; redacted `__repr__` on `AuthSettings` and `LoginRequest`
+    - Routes: `POST /auth/login` (non-blocking scrypt via `asyncio.to_thread`, identical `401` and scrypt work for wrong username and wrong password, missing/malformed hash logs warning without value and returns `401`, rotates token and deletes presented session), `POST /auth/demo` (`404` when `DEMO_MODE=false`, creates `visitor:<uuid4>` or returns existing valid session unchanged), `GET /auth/me`, `POST /auth/logout` (deletes DB row and clears cookie); `/health` stays public
+    - Cookie `saferun_session`: `HttpOnly`, `SameSite=strict`, `Path=/`, `Max-Age` matching session TTL, `Secure` per `COOKIE_SECURE`
+    - Reusable dependencies `require_session` (checks `expires_at > clock_timestamp()` in PostgreSQL) and `require_operator` (`403` for visitors)
+  - Added `hash-password` to `src/saferun/devtools.py` (TTY `getpass` or piped stdin, rejects `< 12` chars, prints only the hash, rejects extra CLI arguments)
+  - Updated `compose.yaml` (`api` service only, `${NAME:-default}` interpolation for all 6 auth vars) and `.env.example` (non-secret defaults, empty `OPERATOR_PASSWORD_HASH=`, comment noting `COOKIE_SECURE=true` for HTTPS)
+  - Created executable `scripts/set_operator_password.sh` (verifies `.env` exists and is gitignored, prompts twice with `read -rs`, pipes password to `docker compose exec -T api python -m saferun.devtools hash-password`, validates output format, replaces or appends `OPERATOR_PASSWORD_HASH` without touching other lines, sets mode `600`, leaves `.env` unchanged on failure, never prints password or hash, recreates `api`)
+  - Added `tests/test_auth.py` (37 tests covering login/rotation, wrong password vs unknown user parity + scrypt spy, missing/malformed hashes + warning without value, missing/invalid CSRF on each POST + no CORS, cookie flags with `Secure` on/off, DB hash-only storage + role CHECK, expired session, logged-out replay, random/tampered tokens, demo off `404` and on reuse, `require_operator` on test-only app + production OpenAPI route list, sanitized `422`, secret absence from `caplog`, non-blocking scrypt, `hash-password` round trip & short-password rejection, settings defaults & compose `api`-only isolation, and `scripts/set_operator_password.sh` in an isolated temp repo with stub `docker`)
+  - Verified: `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`48 files already formatted`), `uv run pytest -v tests/test_db.py` (`93 passed in 0.84s`), `uv run pytest -v tests/test_auth.py` (`37 passed in 6.56s`), and full `uv run pytest -v` (`396 passed, 5 warnings in 390.44s (0:06:30)`)
 
 ## Open items
-- Step 8: FastAPI HTTP API, authentication (supplying `decided_by` to `approvals.decide`), SSE with reconnect, and rate limits.
+- Step 8: 8A (authentication) complete — **deployment must set `COOKIE_SECURE=true`** (compose defaults to `false` for local HTTP). Still open: 8B/8C (API run/ticket/approval/ledger routes supplying `decided_by` from session, SSE with reconnect) and 8D (rate limits, including **login rate limiting**).
 - Step 9: Demo timeouts — ARQ's `in_progress_timeout_s` recovery is `70s` at the default `JOB_TIMEOUT_SECONDS=60`; tune/document demo timeouts for the live crash demo UI.
 - Step 10: Measure intent accuracy — in the live Gemini `agent-all` run, Gemini returned `no_action` for 2 tickets, unlike the fake run.
 
@@ -216,7 +231,7 @@ Step 7 part 2: Optional Gemini LLM provider, bounded retries, `llm-check`, and `
 - Used `async def` handlers with `await asyncio.sleep(...)` and `run_in_threadpool` (with `pool_size=20, max_overflow=20` on `payments` engine) so delays neither block the event loop nor hold a database transaction open, while 20 concurrent requests hit PostgreSQL genuinely in parallel.
 
 ## Unverified points
-- `api` web handlers do not yet read `DATABASE_URL`, `REDIS_URL`, or `DEMO_MODE` (`migrate`, `seed`, `payments-migrate`, and `payments` do read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`).
+- `api` reads `DATABASE_URL` and the auth settings (including reused `DEMO_MODE`) for `/auth/*`, but does not yet read `REDIS_URL`; `migrate`, `seed`, `payments-migrate`, and `payments` read `DATABASE_URL`, and `payments` reads `FAULTS_ENABLED`. Live Docker Compose verification of `/auth/*` and `scripts/set_operator_password.sh` against the rebuilt `api` container has not yet been run (verified via `tests/test_auth.py` with PostgreSQL and a stubbed `docker` wrapper).
 - `FAULTS_ENABLED=true` inside the Docker Compose `payments` container was not toggled live (tested in pytest with `create_app(..., faults_enabled=True)` and a real `uvicorn` subprocess); `verify_step1.sh` verified the default `FAULTS_ENABLED=false` returns `404`.
 - URL-encoding of special characters in DB passwords inside `DATABASE_URL` was not tested (local `.env` uses hex passwords; CI `test` job uses `postgres`).
 - Could not directly confirm whether `arq-docs.helpmanual.io` matches ARQ `0.28.0` verbatim versus an earlier version (runtime behavior was verified against the installed `arq==0.28.0` source code instead).

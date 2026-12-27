@@ -1373,6 +1373,13 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     cfg = _alembic_config()
     assert make_url(os.environ["DATABASE_URL"]) == test_db_url
 
+    command.downgrade(cfg, "0003")
+    with engine.connect() as check_conn:
+        version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        assert version == "0003"
+        auth_table = check_conn.execute(text("SELECT to_regclass('public.auth_sessions')")).scalar()
+        assert auth_table is None
+
     command.downgrade(cfg, "0002")
     with engine.connect() as check_conn:
         tx = check_conn.begin()
@@ -1496,7 +1503,23 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     command.upgrade(cfg, "head")
     with engine.connect() as check_conn:
         version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert version == "0003"
+        assert version == "0004"
+        auth_constraints = {
+            row[0]: row[1]
+            for row in check_conn.execute(
+                text(
+                    """
+                    SELECT conname, pg_get_constraintdef(oid)
+                    FROM pg_constraint
+                    WHERE conrelid = 'auth_sessions'::regclass
+                    """
+                )
+            ).all()
+        }
+        assert auth_constraints["pk_auth_sessions"] == "PRIMARY KEY (token_hash)"
+        assert auth_constraints["ck_auth_sessions_role"] == (
+            "CHECK ((role = ANY (ARRAY['operator'::text, 'visitor'::text])))"
+        )
         uq_def = check_conn.execute(
             text(
                 """
@@ -1520,6 +1543,7 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
             "actions",
             "approvals",
             "run_events",
+            "auth_sessions",
             "alembic_version",
         }.issubset(tables)
         indexes = set(
