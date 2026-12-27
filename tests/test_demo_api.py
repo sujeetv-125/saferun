@@ -23,7 +23,13 @@ from saferun.api.auth import CSRF_HEADER_NAME, CSRF_HEADER_VALUE, SESSION_COOKIE
 from saferun.api.main import create_app
 from saferun.api.passwords import hash_password
 from saferun.devtools import create_agent_runs_for_seeded_tickets_with_skipped
-from saferun.seed import TICKET_ALICE_2000, TICKET_ALICE_5001, seed
+from saferun.seed import (
+    TICKET_ALICE_2000,
+    TICKET_ALICE_5001,
+    TICKET_BOB_SHIPPED,
+    TICKET_CAROL_WRONG_ORDER,
+    seed,
+)
 from tests.crash.harness import (
     ALEMBIC_INI,
     ALEMBIC_PAYMENTS_INI,
@@ -646,6 +652,70 @@ def test_ownership_isolation_identical_404_filtered_lists_and_operator_sees_all(
     assert operator.get(f"/runs/{rid_seeded}").status_code == 200
     op_ledger_runs = {a["run_id"] for a in operator.get("/ledger").json()}
     assert op_ledger_runs == {str(rid_a), str(rid_b), str(rid_seeded)}
+
+
+def test_ticket_order_fields_scoped_to_ticket_customer_and_safe_for_non_uuid(
+    app_engine: Engine,
+    redis_url: str,
+    operator_hash: str,
+) -> None:
+    seed(app_engine)
+    app = create_app(
+        engine=app_engine,
+        settings=_make_settings(operator_hash, demo_mode=True),
+        redis_url=redis_url,
+    )
+    visitor, _ = _new_visitor(app)
+    operator = _new_operator(app)
+
+    demo_tid = visitor.post(
+        "/demo/tickets", json={"scenario": "large_refund"}, headers=CSRF_HEADERS
+    ).json()["ticket_id"]
+
+    # Visitor gets item name, price, and delivery date for their own order.
+    visitor_ticket = visitor.get(f"/tickets/{demo_tid}").json()
+    assert visitor_ticket["order_product_name"] == "Noise-Cancelling Headphones"
+    assert visitor_ticket["order_price_cents"] == 9000
+    assert visitor_ticket["order_delivered_at"] is not None
+
+    visitor_list = visitor.get("/tickets").json()
+    assert len(visitor_list) == 1
+    assert visitor_list[0]["order_product_name"] == "Noise-Cancelling Headphones"
+    assert visitor_list[0]["order_price_cents"] == 9000
+    assert visitor_list[0]["order_delivered_at"] is not None
+
+    # Cross-customer order_ref (Carol referencing Bob's order) must not leak Bob's order details.
+    carol_ticket = operator.get(f"/tickets/{TICKET_CAROL_WRONG_ORDER}").json()
+    assert carol_ticket["order_product_name"] is None
+    assert carol_ticket["order_price_cents"] is None
+    assert carol_ticket["order_delivered_at"] is None
+
+    # Own undelivered order exposes name and price, with delivered_at = None.
+    bob_shipped = operator.get(f"/tickets/{TICKET_BOB_SHIPPED}").json()
+    assert bob_shipped["order_product_name"] == "Webcam Cover"
+    assert bob_shipped["order_price_cents"] == 2500
+    assert bob_shipped["order_delivered_at"] is None
+
+    # Non-UUID order_ref must not error and leaves order fields None.
+    bad_ref_tid = uuid.uuid4()
+    with app_engine.begin() as conn:
+        alice_id = conn.execute(
+            text("SELECT customer_id FROM tickets WHERE id = :tid"),
+            {"tid": TICKET_ALICE_2000},
+        ).scalar_one()
+        conn.execute(
+            text(
+                """
+                INSERT INTO tickets (id, customer_id, subject, body, order_ref)
+                VALUES (:id, :customer_id, 'Bad ref', 'Body', 'not-a-uuid')
+                """
+            ),
+            {"id": bad_ref_tid, "customer_id": alice_id},
+        )
+    bad_ticket = operator.get(f"/tickets/{bad_ref_tid}").json()
+    assert bad_ticket["order_product_name"] is None
+    assert bad_ticket["order_price_cents"] is None
+    assert bad_ticket["order_delivered_at"] is None
 
 
 def test_unauthenticated_401_and_missing_csrf_403(

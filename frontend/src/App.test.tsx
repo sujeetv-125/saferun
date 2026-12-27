@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -137,7 +137,7 @@ describe("SafeRun frontend", () => {
     expect(await screen.findByText("operator")).toBeInTheDocument();
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
-    expect(screen.queryByRole("heading", { name: "Demo scenarios" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "New demo ticket" })).not.toBeInTheDocument();
   });
 
   it("renders readable 429 (with Retry-After), 503, and 409 messages with no POST retry", async () => {
@@ -214,11 +214,19 @@ describe("SafeRun frontend", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
+    const user = userEvent.setup();
     const { container } = render(<App />);
 
-    expect(await screen.findByText(xssTicket.subject)).toBeInTheDocument();
-    expect(screen.getByText(xssTicket.body)).toBeInTheDocument();
-    expect(screen.getByText(`Order ref: ${xssTicket.order_ref}`)).toBeInTheDocument();
+    const inbox = await screen.findByRole("navigation", { name: "Ticket inbox" });
+    const subjectEl = await within(inbox).findByText(xssTicket.subject);
+    await user.click(subjectEl);
+
+    const detail = screen.getByRole("region", { name: "Ticket details" });
+    expect(within(detail).getByText(xssTicket.subject)).toBeInTheDocument();
+    expect(within(detail).getByText(xssTicket.body)).toBeInTheDocument();
+    const messageSection = within(detail).getByRole("region", { name: "Customer message" });
+    await user.click(within(messageSection).getByText("Technical details"));
+    expect(within(messageSection).getByText(xssTicket.order_ref!)).toBeVisible();
     expect(container.querySelector("script")).toBeNull();
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector("b")).toBeNull();
@@ -300,8 +308,7 @@ describe("SafeRun frontend", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<App />);
-    const viewButtons = await screen.findAllByRole("button", { name: "View run" });
-    await user.click(viewButtons[0]!);
+    await user.click(await screen.findByRole("button", { name: /First ticket/ }));
 
     await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
     const es1 = MockEventSource.instances[0]!;
@@ -315,10 +322,11 @@ describe("SafeRun frontend", () => {
       es1.emit("run_event", { id: 2, type: "action.executing", created_at: "2026-12-27T12:00:02Z" }, "2");
     });
 
+    const activity = screen.getByRole("region", { name: "Agent activity" });
     await waitFor(() => {
-      expect(screen.getAllByText("#2")).toHaveLength(1);
+      expect(within(activity).getAllByText("#2")).toHaveLength(1);
     });
-    expect(screen.getAllByText("#1")).toHaveLength(1);
+    expect(within(activity).getAllByText("#1")).toHaveLength(1);
     expect(run1Fetches).toBeGreaterThanOrEqual(2);
 
     act(() => {
@@ -327,11 +335,11 @@ describe("SafeRun frontend", () => {
     expect(es1.closed).toBe(true);
     expect(await screen.findByText("Stream ended")).toBeInTheDocument();
 
-    await user.click(viewButtons[1]!);
+    await user.click(screen.getByRole("button", { name: /Second ticket/ }));
     await waitFor(() => expect(MockEventSource.instances).toHaveLength(2));
     const es2 = MockEventSource.instances[1]!;
     expect(es2.url).toBe("/runs/r-2/events");
-    expect(screen.queryByText("#2")).not.toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Agent activity" })).queryByText("#2")).not.toBeInTheDocument();
   });
 
   it("shows reconnecting on temporary drop and clear 429/404/401 messages with retry on closed stream", async () => {
@@ -394,7 +402,7 @@ describe("SafeRun frontend", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "View run" }));
+    await user.click(await screen.findByRole("button", { name: /Error stream ticket/ }));
     await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
     const es1 = MockEventSource.instances[0]!;
 
@@ -501,12 +509,18 @@ describe("SafeRun frontend", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "View run" }));
-    expect(await screen.findByText(firstHash)).toBeInTheDocument();
-    expect(screen.getByText("$90.00 (9000 cents)")).toBeInTheDocument();
+    const inbox = await screen.findByRole("navigation", { name: "Ticket inbox" });
+    await user.click(await within(inbox).findByText("Large refund"));
+    const approvalRegion = await screen.findByRole("region", { name: "Approval needed" });
+    expect(within(approvalRegion).getByText("$90.00")).toBeInTheDocument();
+    // Hash is kept inside closed Technical details by default and visible when opened.
+    const hashEl = within(approvalRegion).getByText(firstHash);
+    expect(hashEl).not.toBeVisible();
+    await user.click(within(approvalRegion).getByText("Technical details"));
+    expect(hashEl).toBeVisible();
 
-    const approveBtn = screen.getByRole("button", { name: "Approve" });
-    const rejectBtn = screen.getByRole("button", { name: "Reject" });
+    const approveBtn = within(approvalRegion).getByRole("button", { name: "Approve" });
+    const rejectBtn = within(approvalRegion).getByRole("button", { name: "Reject" });
     await user.click(approveBtn);
 
     // Buttons are disabled while sending.
@@ -520,12 +534,12 @@ describe("SafeRun frontend", () => {
     act(() => {
       resolveFirstPost?.(jsonResponse({ detail: "Action hash mismatch" }, 409));
     });
-    expect(await screen.findByText(reloadedHash)).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(/Conflict/i);
+    expect(await within(approvalRegion).findByText(reloadedHash)).toBeVisible();
+    expect(within(approvalRegion).getByRole("status")).toHaveTextContent(/Conflict/i);
     expect(sentBodies).toHaveLength(1);
 
     // Second explicit click sends the newly displayed hash.
-    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await user.click(within(approvalRegion).getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(sentBodies).toHaveLength(2));
     expect(sentBodies[1]).toEqual({ args_hash: reloadedHash, decision: "approve" });
   });
@@ -596,14 +610,17 @@ describe("SafeRun frontend", () => {
     // Ledger table renders visible action row.
     expect(await screen.findByText("Auto")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "View run" }));
+    const inbox = screen.getByRole("navigation", { name: "Ticket inbox" });
+    await user.click(within(inbox).getByText("Payments down ticket"));
     expect(await screen.findByRole("alert")).toHaveTextContent(/Payment service unavailable/i);
     expect(screen.queryByText(/No payments recorded/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/0 records/i)).not.toBeInTheDocument();
 
     // When service recovers and returns 200 [], only then show "No payments recorded".
     paymentsStatus = 200;
-    await user.click(screen.getAllByRole("button", { name: "Refresh" })[1]!);
+    await user.click(screen.getByRole("button", { name: "Refresh payments" }));
     expect(await screen.findByText(/No payments recorded for this run yet/i)).toBeInTheDocument();
+    expect(screen.getByText("0 records from the payment service yet.")).toBeInTheDocument();
   });
 
   it("renders crash demo states strictly from real events (armed, fired/recovering, skipped)", async () => {
@@ -660,7 +677,7 @@ describe("SafeRun frontend", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "View run" }));
+    await user.click(await screen.findByRole("button", { name: /Crash demo ticket/ }));
     await user.click(await screen.findByRole("button", { name: "Arm crash demo" }));
     expect(await screen.findByText(/Crash armed:/i)).toBeInTheDocument();
 
@@ -675,5 +692,307 @@ describe("SafeRun frontend", () => {
       es.emit("run_event", { id: 12, type: "demo.crash_skipped", created_at: "2026-12-27T12:00:06Z" }, "12");
     });
     expect(await screen.findByText(/Crash skipped \(cooldown\)/i)).toBeInTheDocument();
+  });
+
+  it("shows readable order details instead of order UUIDs and keeps recipient visible in approval", async () => {
+    const user = userEvent.setup();
+    const orderUuid = "20000000-0000-4000-8000-000000000099";
+    const ticket: Ticket = {
+      id: "30000000-0000-4000-8000-000000000099",
+      customer_id: "10000000-0000-4000-8000-000000000099",
+      subject: "Refund request for Noise-Cancelling Headphones",
+      body: "Defective headphones.",
+      order_ref: orderUuid,
+      order_product_name: "Noise-Cancelling Headphones",
+      order_price_cents: 9000,
+      order_delivered_at: "2026-12-24T12:00:00Z",
+      owner_subject: "visitor:1",
+      created_at: "2026-12-27T12:00:00Z",
+      latest_run_id: "40000000-0000-4000-8000-000000000099",
+      latest_run_status: "waiting_approval",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return jsonResponse({ subject: "visitor:1", role: "visitor" });
+      }
+      if (url === "/tickets") {
+        return jsonResponse([ticket]);
+      }
+      if (url === "/ledger") {
+        return jsonResponse([]);
+      }
+      if (url === `/runs/${ticket.latest_run_id}`) {
+        return jsonResponse({
+          id: ticket.latest_run_id,
+          ticket_id: ticket.id,
+          status: "waiting_approval",
+          created_at: "2026-12-27T12:00:00Z",
+          updated_at: "2026-12-27T12:00:00Z",
+          events: [],
+          actions: [
+            {
+              id: "act-ord",
+              type: "refund",
+              amount_cents: 9000,
+              status: "awaiting_approval",
+              created_at: "2026-12-27T12:00:00Z",
+              updated_at: "2026-12-27T12:00:00Z",
+            },
+          ],
+          pending_approval: {
+            action_id: "act-ord",
+            args_hash: "sha256-test-hash",
+            args: {
+              order_id: orderUuid,
+              amount_cents: 9000,
+              recipient: "demo-customer@example.com",
+            },
+          },
+        });
+      }
+      if (url === `/runs/${ticket.latest_run_id}/payments`) {
+        return jsonResponse([]);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /Noise-Cancelling Headphones/ }));
+
+    const messageRegion = await screen.findByRole("region", { name: "Customer message" });
+    expect(within(messageRegion).getByText(/Noise-Cancelling Headphones · \$90\.00 · Delivered/)).toBeVisible();
+    expect(within(messageRegion).getByText(orderUuid)).not.toBeVisible();
+
+    const approvalRegion = screen.getByRole("region", { name: "Approval needed" });
+    expect(within(approvalRegion).getByText(/Noise-Cancelling Headphones · \$90\.00 · Delivered/)).toBeVisible();
+    expect(within(approvalRegion).getByText("demo-customer@example.com")).toBeVisible();
+    expect(within(approvalRegion).getByText("sha256-test-hash")).not.toBeVisible();
+
+    // Back button returns to inbox state (clears open ticket).
+    await user.click(screen.getByRole("button", { name: "Back to tickets" }));
+    expect(screen.queryByRole("region", { name: "Customer message" })).not.toBeInTheDocument();
+  });
+
+  it("shows truthful payment summary across loading, unavailable, zero, and loaded states", async () => {
+    const user = userEvent.setup();
+    const ticket: Ticket = {
+      id: "t-sum",
+      customer_id: "c-1",
+      subject: "Summary check ticket",
+      body: "Please refund $90.00",
+      order_ref: null,
+      owner_subject: "visitor:1",
+      created_at: "2026-12-27T12:00:00Z",
+      latest_run_id: "r-sum",
+      latest_run_status: "completed",
+    };
+    let resolvePayments: ((resp: Response) => void) | null = null;
+    let callCount = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/auth/me") {
+        return jsonResponse({ subject: "visitor:1", role: "visitor" });
+      }
+      if (url === "/tickets") {
+        return jsonResponse([ticket]);
+      }
+      if (url === "/ledger") {
+        return jsonResponse([]);
+      }
+      if (url === "/runs/r-sum") {
+        return jsonResponse({
+          id: "r-sum",
+          ticket_id: "t-sum",
+          status: "completed",
+          created_at: "2026-12-27T12:00:00Z",
+          updated_at: "2026-12-27T12:00:10Z",
+          events: [{ id: 1, type: "plan.saved", created_at: "2026-12-27T12:00:01Z" }],
+          actions: [],
+          pending_approval: null,
+        });
+      }
+      if (url === "/runs/r-sum/payments") {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolvePayments = resolve;
+          });
+        }
+        if (callCount === 2) {
+          return jsonResponse({ detail: "Payment service unavailable" }, 503);
+        }
+        if (callCount === 3) {
+          return jsonResponse([], 200);
+        }
+        return jsonResponse(
+          [{ type: "refund", amount_cents: 9000, status: "accepted", created_at: "2026-12-27T12:00:05Z" }],
+          200,
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /Summary check ticket/ }));
+
+    const paymentRegion = screen.getByRole("region", { name: "What the payment service recorded" });
+    expect(within(paymentRegion).getByText("Loading payment service records…")).toBeInTheDocument();
+
+    act(() => {
+      resolvePayments?.(jsonResponse({ detail: "temp" }, 503));
+    });
+    expect(
+      await within(paymentRegion).findByText(
+        "Payment service unavailable — cannot verify recorded payments.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(paymentRegion).queryByText(/refund recorded/i)).not.toBeInTheDocument();
+
+    await user.click(within(paymentRegion).getByRole("button", { name: "Refresh payments" }));
+    expect(
+      await within(paymentRegion).findByText(
+        "Payment service unavailable — cannot verify recorded payments.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(paymentRegion).getByRole("button", { name: "Refresh payments" }));
+    expect(
+      await within(paymentRegion).findByText("0 records from the payment service yet."),
+    ).toBeInTheDocument();
+
+    await user.click(within(paymentRegion).getByRole("button", { name: "Refresh payments" }));
+    expect(
+      await within(paymentRegion).findByText("1 refund recorded by the payment service."),
+    ).toBeInTheDocument();
+    expect(within(paymentRegion).queryByText(/recovered/i)).not.toBeInTheDocument();
+  });
+
+  it("advances the three-step visitor guide from real state and allows dismissal", async () => {
+    const user = userEvent.setup();
+    const createdTicket: Ticket = {
+      id: "t-guide",
+      customer_id: "c-guide",
+      subject: "Refund request for Noise-Cancelling Headphones",
+      body: "My headphones arrived defective. Please refund $90.00.",
+      order_ref: "ord-guide",
+      order_product_name: "Noise-Cancelling Headphones",
+      order_price_cents: 9000,
+      order_delivered_at: "2026-12-24T12:00:00Z",
+      owner_subject: "visitor:1",
+      created_at: "2026-12-27T12:00:00Z",
+      latest_run_id: null,
+      latest_run_status: null,
+    };
+    let ticketsState: Ticket[] = [];
+    let runEvents: Array<{ id: number; type: string; created_at: string }> = [];
+    let runStatus = "waiting_approval";
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/auth/me") {
+        return jsonResponse({ subject: "visitor:1", role: "visitor" });
+      }
+      if (url === "/tickets" && method === "GET") {
+        return jsonResponse(ticketsState);
+      }
+      if (url === "/ledger" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/demo/tickets" && method === "POST") {
+        ticketsState = [createdTicket];
+        return jsonResponse({ ticket_id: createdTicket.id }, 201);
+      }
+      if (url === `/tickets/${createdTicket.id}/runs` && method === "POST") {
+        ticketsState = [
+          { ...createdTicket, latest_run_id: "r-guide", latest_run_status: "waiting_approval" },
+        ];
+        return jsonResponse({ run_id: "r-guide", status: "waiting_approval" }, 202);
+      }
+      if (url === "/runs/r-guide" && method === "GET") {
+        return jsonResponse({
+          id: "r-guide",
+          ticket_id: createdTicket.id,
+          status: runStatus,
+          created_at: "2026-12-27T12:00:00Z",
+          updated_at: "2026-12-27T12:00:01Z",
+          events: runEvents,
+          actions: [
+            {
+              id: "act-guide",
+              type: "refund",
+              amount_cents: 9000,
+              status: runStatus === "waiting_approval" ? "awaiting_approval" : "approved",
+              created_at: "2026-12-27T12:00:00Z",
+              updated_at: "2026-12-27T12:00:01Z",
+            },
+          ],
+          pending_approval:
+            runStatus === "waiting_approval"
+              ? {
+                  action_id: "act-guide",
+                  args_hash: "hash-guide",
+                  args: { order_id: "ord-guide", amount_cents: 9000 },
+                }
+              : null,
+        });
+      }
+      if (url === "/runs/r-guide/payments" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/runs/r-guide/crash" && method === "POST") {
+        runEvents = [
+          { id: 1, type: "demo.crash_armed", created_at: "2026-12-27T12:00:02Z" },
+        ];
+        return jsonResponse({ run_id: "r-guide", status: "waiting_approval", armed: true }, 202);
+      }
+      if (url === "/actions/act-guide/decision" && method === "POST") {
+        runStatus = "queued";
+        runEvents = [
+          ...runEvents,
+          { id: 2, type: "approval.approved", created_at: "2026-12-27T12:00:03Z" },
+        ];
+        return jsonResponse({ run_id: "r-guide", status: "queued" }, 200);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const guide = await screen.findByRole("region", { name: "Demo guide" });
+    const stepItems = within(guide).getAllByRole("listitem");
+    expect(stepItems[0]).toHaveAttribute("aria-current", "step");
+    expect(stepItems[0]).toHaveTextContent("Current");
+
+    // Step 1: create large refund ticket.
+    await user.click(screen.getByRole("button", { name: /Large refund · \$90\.00/ }));
+    await waitFor(() => {
+      expect(within(guide).getAllByRole("listitem")[0]).toHaveTextContent("Done");
+      expect(within(guide).getAllByRole("listitem")[1]).toHaveAttribute("aria-current", "step");
+    });
+
+    // Start the run and press crash.
+    await user.click(await screen.findByRole("button", { name: "Start run" }));
+    await user.click(await screen.findByRole("button", { name: "Arm crash demo" }));
+    await waitFor(() => {
+      expect(within(guide).getAllByRole("listitem")[1]).toHaveTextContent("Done");
+      expect(within(guide).getAllByRole("listitem")[2]).toHaveAttribute("aria-current", "step");
+    });
+
+    // Step 3: approve.
+    await user.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(within(guide).getAllByRole("listitem")[2]).toHaveTextContent("Done");
+      expect(within(guide).getByText("All three steps complete.")).toBeInTheDocument();
+    });
+
+    // Dismiss hides the guide.
+    await user.click(within(guide).getByRole("button", { name: "Dismiss guide" }));
+    expect(screen.queryByRole("region", { name: "Demo guide" })).not.toBeInTheDocument();
   });
 });

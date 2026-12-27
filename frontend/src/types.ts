@@ -13,6 +13,9 @@ export interface Ticket {
   subject: string;
   body: string;
   order_ref: string | null;
+  order_product_name?: string | null;
+  order_price_cents?: number | null;
+  order_delivered_at?: string | null;
   owner_subject: string | null;
   created_at: string;
   latest_run_id: string | null;
@@ -86,3 +89,9 @@ export interface PaymentRecord {
   status: string;
   created_at: string;
 }
+
+export type PaymentsState =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ready"; records: PaymentRecord[] }
+  | { kind: "unavailable"; message: string };

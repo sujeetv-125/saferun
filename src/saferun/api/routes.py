@@ -130,6 +130,9 @@ class TicketResponse(BaseModel):
     subject: str
     body: str
     order_ref: str | None
+    order_product_name: str | None = None
+    order_price_cents: int | None = None
+    order_delivered_at: datetime | None = None
     owner_subject: str | None
     created_at: datetime
     latest_run_id: str | None
@@ -318,6 +321,9 @@ def _row_to_ticket_response(row: Any) -> TicketResponse:
         subject=row.subject,
         body=row.body,
         order_ref=row.order_ref,
+        order_product_name=row.order_product_name,
+        order_price_cents=row.order_price_cents,
+        order_delivered_at=row.order_delivered_at,
         owner_subject=row.owner_subject,
         created_at=row.created_at,
         latest_run_id=str(row.latest_run_id) if row.latest_run_id is not None else None,
@@ -332,9 +338,15 @@ def _list_tickets_query(engine: Engine, session: AuthSession) -> list[TicketResp
                 text(
                     """
                     SELECT t.id, t.customer_id, t.subject, t.body, t.order_ref,
+                           o.product_name AS order_product_name,
+                           o.price_cents AS order_price_cents,
+                           o.delivered_at AS order_delivered_at,
                            t.owner_subject, t.created_at,
                            lr.id AS latest_run_id, lr.status AS latest_run_status
                     FROM tickets t
+                    LEFT JOIN orders o
+                           ON o.id::text = t.order_ref
+                          AND o.customer_id = t.customer_id
                     LEFT JOIN LATERAL (
                         SELECT r.id, r.status
                         FROM runs r
@@ -351,9 +363,15 @@ def _list_tickets_query(engine: Engine, session: AuthSession) -> list[TicketResp
                 text(
                     """
                     SELECT t.id, t.customer_id, t.subject, t.body, t.order_ref,
+                           o.product_name AS order_product_name,
+                           o.price_cents AS order_price_cents,
+                           o.delivered_at AS order_delivered_at,
                            t.owner_subject, t.created_at,
                            lr.id AS latest_run_id, lr.status AS latest_run_status
                     FROM tickets t
+                    LEFT JOIN orders o
+                           ON o.id::text = t.order_ref
+                          AND o.customer_id = t.customer_id
                     LEFT JOIN LATERAL (
                         SELECT r.id, r.status
                         FROM runs r
@@ -379,9 +397,15 @@ def _get_ticket_query(
                 text(
                     """
                     SELECT t.id, t.customer_id, t.subject, t.body, t.order_ref,
+                           o.product_name AS order_product_name,
+                           o.price_cents AS order_price_cents,
+                           o.delivered_at AS order_delivered_at,
                            t.owner_subject, t.created_at,
                            lr.id AS latest_run_id, lr.status AS latest_run_status
                     FROM tickets t
+                    LEFT JOIN orders o
+                           ON o.id::text = t.order_ref
+                          AND o.customer_id = t.customer_id
                     LEFT JOIN LATERAL (
                         SELECT r.id, r.status
                         FROM runs r
@@ -399,9 +423,15 @@ def _get_ticket_query(
                 text(
                     """
                     SELECT t.id, t.customer_id, t.subject, t.body, t.order_ref,
+                           o.product_name AS order_product_name,
+                           o.price_cents AS order_price_cents,
+                           o.delivered_at AS order_delivered_at,
                            t.owner_subject, t.created_at,
                            lr.id AS latest_run_id, lr.status AS latest_run_status
                     FROM tickets t
+                    LEFT JOIN orders o
+                           ON o.id::text = t.order_ref
+                          AND o.customer_id = t.customer_id
                     LEFT JOIN LATERAL (
                         SELECT r.id, r.status
                         FROM runs r
