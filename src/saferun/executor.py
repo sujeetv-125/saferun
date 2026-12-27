@@ -45,6 +45,7 @@ FAILED_HTTP_STATUSES = frozenset({400, 404, 422})
 @dataclass(frozen=True)
 class PlannerResult:
     status: Literal["ready", "no_action", "failed", "retry"]
+    retry_defer_s: float | None = None
 
 
 Planner = Callable[[Engine, Lease], PlannerResult]
@@ -57,6 +58,7 @@ class RunProcessResult:
     should_retry: bool = False
     needs_attention: bool = False
     stale_lease: bool = False
+    retry_defer_s: float | None = None
 
 
 def _parse_positive_float(raw: str, name: str) -> float:
@@ -302,7 +304,12 @@ async def process_run(
                         return RunProcessResult(acquired=True, stale_lease=True)
                     crashpoints.hit("before_release")
                     await asyncio.to_thread(release, db_engine, lease, "queued")
-                    return RunProcessResult(acquired=True, status="queued", should_retry=True)
+                    return RunProcessResult(
+                        acquired=True,
+                        status="queued",
+                        should_retry=True,
+                        retry_defer_s=plan_result.retry_defer_s,
+                    )
                 if plan_result.status == "failed":
                     await _stop_renewer(stop_event, renew_task)
                     if stale_event.is_set():

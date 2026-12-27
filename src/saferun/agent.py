@@ -14,6 +14,7 @@ never stops or duplicates execution, and resume never calls the LLM.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
 from uuid import UUID
@@ -26,16 +27,25 @@ from typing_extensions import TypedDict
 from saferun import crashpoints
 from saferun.checkpoints import FencedPostgresSaver
 from saferun.executor import PlannerResult
-from saferun.leases import Lease, record_run_event
+from saferun.leases import Lease, _insert_run_event, assert_lease, record_run_event
 from saferun.ledger import ActionProposal, save_plan
 from saferun.llm import (
     InvalidLLMOutput,
+    LLMAuthError,
     LLMClient,
+    LLMRateLimited,
+    LLMRequestError,
+    LLMSafetyBlocked,
     LLMUnavailable,
     TicketData,
     TicketOrderView,
+    compute_llm_retry_defer_seconds,
+    get_llm_max_attempts,
     get_llm_provider,
+    get_llm_rate_limit_defer_bounds,
+    get_llm_rate_limit_max_attempts,
     parse_llm_proposal,
+    redact_secret,
 )
 
 
@@ -54,6 +64,7 @@ class AgentState(TypedDict, total=False):
     approval_decision: str | None
     plan_outcome: str | None
     plan_reason: str | None
+    plan_status_code: int | None
 
 
 def _parse_uuid_or_none(value: str | None) -> UUID | None:
@@ -85,7 +96,10 @@ def _has_existing_plan(engine: Engine, run_id: UUID) -> str | None:
                       'plan.saved',
                       'plan.rejected',
                       'plan.no_action',
-                      'plan.invalid_output'
+                      'plan.invalid_output',
+                      'plan.llm_failed',
+                      'plan.llm_auth_error',
+                      'plan.llm_blocked'
                   )
                 ORDER BY id ASC
                 LIMIT 1
@@ -97,9 +111,87 @@ def _has_existing_plan(engine: Engine, run_id: UUID) -> str | None:
         return "ready"
     if event_type == "plan.no_action":
         return "no_action"
-    if event_type == "plan.invalid_output":
+    if event_type in (
+        "plan.invalid_output",
+        "plan.llm_failed",
+        "plan.llm_auth_error",
+        "plan.llm_blocked",
+    ):
         return "failed"
     return None
+
+
+def _sanitize_for_event(text_value: str) -> str:
+    return redact_secret(text_value, os.environ.get("GEMINI_API_KEY", ""))
+
+
+def _record_transient_llm_error(
+    engine: Engine,
+    lease: Lease,
+    *,
+    event_type: str,
+    error_type: str,
+    status_code: int | None,
+    reason: str,
+    max_attempts: int,
+    retry_defer_fn: Callable[[int], float | None],
+) -> PlannerResult:
+    """Count prior events of event_type and fail permanently once max_attempts is reached."""
+    safe_reason = _sanitize_for_event(reason)
+    with engine.begin() as conn:
+        assert_lease(conn, lease)
+        prior_count = int(
+            conn.execute(
+                text(
+                    """
+                    SELECT count(*)
+                    FROM run_events
+                    WHERE run_id = :run_id AND type = :event_type
+                    """
+                ),
+                {"run_id": lease.run_id, "event_type": event_type},
+            ).scalar_one()
+        )
+        attempt = prior_count + 1
+        defer_s: float | None = None
+        if attempt < max_attempts:
+            defer_s = retry_defer_fn(attempt)
+
+        payload: dict[str, Any] = {
+            "error": safe_reason,
+            "error_type": error_type,
+            "status_code": status_code,
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "needs_attention": False,
+        }
+        if defer_s is not None:
+            payload["retry_defer_s"] = defer_s
+        _insert_run_event(
+            conn,
+            run_id=lease.run_id,
+            event_type=event_type,
+            payload=payload,
+        )
+
+        if attempt >= max_attempts:
+            _insert_run_event(
+                conn,
+                run_id=lease.run_id,
+                event_type="plan.llm_failed",
+                payload={
+                    "reason": "llm_attempts_exhausted",
+                    "last_error_type": error_type,
+                    "last_event_type": event_type,
+                    "status_code": status_code,
+                    "attempts": attempt,
+                    "max_attempts": max_attempts,
+                    "needs_attention": True,
+                },
+            )
+            return PlannerResult(status="failed")
+
+    return PlannerResult(status="retry", retry_defer_s=defer_s)
 
 
 def _read_approval_decision(engine: Engine, run_id: UUID) -> str | None:
@@ -162,6 +254,10 @@ def plan_run(
     llm: LLMClient | None = None,
     database_url: str | None = None,
     resume_value: Any = None,
+    max_llm_attempts: int | None = None,
+    max_rate_limit_attempts: int | None = None,
+    rate_limit_base_defer_s: float | None = None,
+    rate_limit_max_defer_s: float | None = None,
 ) -> PlannerResult:
     """Plan or resume a run via LangGraph using Lease and FencedPostgresSaver.
 
@@ -290,7 +386,36 @@ def plan_run(
     def propose_node(state: AgentState) -> dict[str, Any]:
         ticket_data = TicketData.model_validate(state["ticket"])
         orders_view = tuple(TicketOrderView.model_validate(o) for o in state["customer_orders"])
-        raw = llm_client.propose(ticket=ticket_data, customer_orders=orders_view)
+        try:
+            raw = llm_client.propose(ticket=ticket_data, customer_orders=orders_view)
+        except LLMSafetyBlocked as exc:
+            return {
+                "proposal": None,
+                "plan_outcome": "blocked",
+                "plan_reason": _sanitize_for_event(exc.reason),
+                "plan_status_code": exc.status_code,
+            }
+        except LLMAuthError as exc:
+            return {
+                "proposal": None,
+                "plan_outcome": "auth_error",
+                "plan_reason": _sanitize_for_event(str(exc)),
+                "plan_status_code": exc.status_code,
+            }
+        except LLMRequestError as exc:
+            return {
+                "proposal": None,
+                "plan_outcome": "request_error",
+                "plan_reason": _sanitize_for_event(str(exc)),
+                "plan_status_code": exc.status_code,
+            }
+        except InvalidLLMOutput as exc:
+            return {
+                "proposal": None,
+                "plan_outcome": "invalid_output",
+                "plan_reason": _sanitize_for_event(str(exc)),
+                "plan_status_code": None,
+            }
         crashpoints.hit("after_llm")
         try:
             proposal = parse_llm_proposal(raw)
@@ -298,34 +423,76 @@ def plan_run(
             return {
                 "proposal": None,
                 "plan_outcome": "invalid_output",
-                "plan_reason": str(exc),
+                "plan_reason": _sanitize_for_event(str(exc)),
+                "plan_status_code": None,
             }
         return {
             "proposal": proposal.model_dump(),
             "plan_outcome": None,
             "plan_reason": None,
+            "plan_status_code": None,
         }
 
     def save_plan_node(state: AgentState) -> dict[str, Any]:
-        if state.get("plan_outcome") == "invalid_output":
+        outcome_before_save = state.get("plan_outcome")
+        if outcome_before_save == "invalid_output":
             record_run_event(
                 engine,
                 lease,
                 "plan.invalid_output",
-                {"reason": state.get("plan_reason") or "invalid_llm_output"},
+                {
+                    "reason": _sanitize_for_event(state.get("plan_reason") or "invalid_llm_output"),
+                    "needs_attention": True,
+                },
+            )
+            return {"plan_outcome": "failed"}
+        if outcome_before_save == "blocked":
+            record_run_event(
+                engine,
+                lease,
+                "plan.llm_blocked",
+                {
+                    "reason": _sanitize_for_event(state.get("plan_reason") or "safety_blocked"),
+                    "needs_attention": True,
+                },
+            )
+            return {"plan_outcome": "failed"}
+        if outcome_before_save == "auth_error":
+            record_run_event(
+                engine,
+                lease,
+                "plan.llm_auth_error",
+                {
+                    "reason": _sanitize_for_event(state.get("plan_reason") or "auth_error"),
+                    "status_code": state.get("plan_status_code"),
+                    "needs_attention": True,
+                },
+            )
+            return {"plan_outcome": "failed"}
+        if outcome_before_save == "request_error":
+            record_run_event(
+                engine,
+                lease,
+                "plan.llm_failed",
+                {
+                    "reason": _sanitize_for_event(state.get("plan_reason") or "request_error"),
+                    "status_code": state.get("plan_status_code"),
+                    "needs_attention": True,
+                },
             )
             return {"plan_outcome": "failed"}
 
         try:
             proposal = parse_llm_proposal(state.get("proposal"))
         except InvalidLLMOutput as exc:
+            safe_reason = _sanitize_for_event(str(exc))
             record_run_event(
                 engine,
                 lease,
                 "plan.invalid_output",
-                {"reason": str(exc)},
+                {"reason": safe_reason, "needs_attention": True},
             )
-            return {"plan_outcome": "failed", "plan_reason": str(exc)}
+            return {"plan_outcome": "failed", "plan_reason": safe_reason}
 
         if proposal.intent == "none":
             save_plan(engine, lease, ())
@@ -410,14 +577,44 @@ def plan_run(
                     durability="sync",
                 )
             interrupted = "__interrupt__" in final_state
-    except LLMUnavailable as exc:
-        record_run_event(
+    except LLMRateLimited as exc:
+        rl_cap = (
+            get_llm_rate_limit_max_attempts()
+            if max_rate_limit_attempts is None
+            else int(max_rate_limit_attempts)
+        )
+        env_base, env_max = get_llm_rate_limit_defer_bounds()
+        base_s = env_base if rate_limit_base_defer_s is None else float(rate_limit_base_defer_s)
+        max_s = env_max if rate_limit_max_defer_s is None else float(rate_limit_max_defer_s)
+        retry_after_s = exc.retry_after_s
+        return _record_transient_llm_error(
             engine,
             lease,
-            "plan.llm_unavailable",
-            {"error": str(exc)},
+            event_type="plan.llm_rate_limited",
+            error_type=exc.error_type,
+            status_code=exc.status_code,
+            reason=str(exc),
+            max_attempts=rl_cap,
+            retry_defer_fn=lambda attempt: compute_llm_retry_defer_seconds(
+                "rate_limited",
+                attempt,
+                retry_after_s=retry_after_s,
+                base_defer_s=base_s,
+                max_defer_s=max_s,
+            ),
         )
-        return PlannerResult(status="retry")
+    except LLMUnavailable as exc:
+        unavail_cap = get_llm_max_attempts() if max_llm_attempts is None else int(max_llm_attempts)
+        return _record_transient_llm_error(
+            engine,
+            lease,
+            event_type="plan.llm_unavailable",
+            error_type=exc.error_type,
+            status_code=exc.status_code,
+            reason=str(exc),
+            max_attempts=unavail_cap,
+            retry_defer_fn=lambda _attempt: None,
+        )
 
     if interrupted:
         crashpoints.hit("after_interrupt_saved")

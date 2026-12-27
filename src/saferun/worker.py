@@ -13,6 +13,7 @@ from arq.worker import Retry, func
 from saferun.agent import plan_run
 from saferun.db import make_engine
 from saferun.executor import DEFAULT_LEASE_TTL_SECONDS, _parse_positive_float, process_run
+from saferun.llm import get_llm_provider
 
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_JOB_TIMEOUT_SECONDS = 60.0
@@ -84,6 +85,12 @@ async def enqueue_run(redis: ArqRedis, run_id: UUID) -> Job | None:
 
 
 async def startup(ctx: dict[str, Any]) -> None:
+    if "planner" not in ctx and "llm" not in ctx:
+        ctx["llm"] = await asyncio.to_thread(
+            get_llm_provider,
+            job_timeout_s=get_job_timeout_seconds(),
+        )
+        ctx["_owns_llm"] = True
     if "engine" not in ctx:
         ctx["engine"] = await asyncio.to_thread(make_engine)
         ctx["_owns_engine"] = True
@@ -100,6 +107,11 @@ async def shutdown(ctx: dict[str, Any]) -> None:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    llm = ctx.get("llm")
+    if llm is not None and ctx.get("_owns_llm"):
+        close_fn = getattr(llm, "close", None)
+        if callable(close_fn):
+            await asyncio.to_thread(close_fn)
     engine = ctx.get("engine")
     if engine is not None and ctx.get("_owns_engine"):
         await asyncio.to_thread(engine.dispose)
@@ -110,6 +122,14 @@ async def process_run_job(ctx: dict[str, Any], run_id_str: str) -> None:
     attempt = int(ctx.get("job_try", 1))
     job_id = str(ctx.get("job_id") or job_id_for_run(run_id))
     owner = owner_for_attempt(job_id, attempt)
+    planner = ctx.get("planner")
+    if planner is None:
+        llm = ctx.get("llm")
+
+        def _default_planner(eng: Any, lease: Any) -> Any:
+            return plan_run(eng, lease, llm=llm)
+
+        planner = _default_planner
     result = await process_run(
         run_id,
         owner,
@@ -118,10 +138,15 @@ async def process_run_job(ctx: dict[str, Any], run_id_str: str) -> None:
         lease_ttl_s=ctx.get("lease_ttl_s"),
         http_timeout_s=ctx.get("http_timeout_s"),
         renew_interval_s=ctx.get("renew_interval_s"),
-        planner=ctx.get("planner", plan_run),
+        planner=planner,
     )
     if result.should_retry:
-        raise Retry(defer=retry_delay_seconds(attempt))
+        defer = (
+            result.retry_defer_s
+            if result.retry_defer_s is not None
+            else retry_delay_seconds(attempt)
+        )
+        raise Retry(defer=defer)
 
 
 class WorkerSettings:

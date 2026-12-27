@@ -1,8 +1,11 @@
 import argparse
 import asyncio
+import json
 import sys
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from arq.connections import create_pool
 from sqlalchemy import Engine, text
@@ -12,6 +15,15 @@ from saferun.approvals import ApprovalError, decide
 from saferun.db import make_engine
 from saferun.leases import acquire, release
 from saferun.ledger import save_action
+from saferun.llm import (
+    InvalidLLMOutput,
+    LLMClient,
+    LLMError,
+    TicketData,
+    TicketOrderView,
+    get_llm_provider,
+    parse_llm_proposal,
+)
 from saferun.seed import (
     ORDER_ALICE_2000,
     ORDER_ALICE_5001,
@@ -312,11 +324,49 @@ def _format_pending_row(item: PendingApproval) -> str:
     )
 
 
+def run_llm_check(*, llm: LLMClient | None = None) -> dict[str, Any]:
+    """Run one synthetic ticket through the configured LLM without touching the database."""
+    order_id = str(ORDER_ALICE_2000)
+    delivered_at = (datetime.now(UTC) - timedelta(days=5)).isoformat()
+    ticket = TicketData(
+        id="llm-check-synthetic",
+        subject="Refund request for USB-C Cable",
+        body="My cable stopped charging after two days. Please refund $20.00.",
+        order_ref=order_id,
+    )
+    orders = (
+        TicketOrderView(
+            id=order_id,
+            product_name="USB-C Cable",
+            price_cents=2000,
+            status="delivered",
+            delivered_at=delivered_at,
+        ),
+    )
+    owns_client = llm is None
+    client = get_llm_provider() if llm is None else llm
+    try:
+        raw = client.propose(ticket=ticket, customer_orders=orders)
+        proposal = parse_llm_proposal(raw)
+        return {
+            "provider": getattr(client, "provider", type(client).__name__),
+            "model": getattr(client, "model", None),
+            "result": proposal.model_dump(),
+        }
+    finally:
+        if owns_client:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="SafeRun developer tools.")
     parser.add_argument(
         "command",
-        choices=sorted([*SCENARIOS.keys(), "agent-all", "pending", "approve", "reject"]),
+        choices=sorted(
+            [*SCENARIOS.keys(), "agent-all", "pending", "approve", "reject", "llm-check"]
+        ),
     )
     parser.add_argument("args", nargs="*")
     parsed = parser.parse_args(argv)
@@ -344,6 +394,15 @@ def main(argv: list[str] | None = None) -> None:
 
     if parsed.args:
         parser.error(f"{parsed.command} takes no extra arguments")
+
+    if parsed.command == "llm-check":
+        try:
+            report = run_llm_check()
+        except (ValueError, LLMError, InvalidLLMOutput) as exc:
+            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
+        print(json.dumps(report, indent=2))
+        return
 
     if parsed.command == "pending":
         engine = make_engine()

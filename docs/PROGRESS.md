@@ -1,7 +1,7 @@
 # Progress
 
 ## Current step
-Step 7 part 1: Human approval, LangGraph interrupt/resume, and devtools approval CLI (complete; real free-tier LLM deferred)
+Step 7 part 2: Optional Gemini LLM provider, bounded retries, `llm-check`, and `demo_reset.sh` (complete; mocked tests and user-run live verification passed)
 
 ## Done
 - Step 1A (`61ca607 chore: skelton`):
@@ -158,11 +158,42 @@ Step 7 part 1: Human approval, LangGraph interrupt/resume, and devtools approval
   - Added `after_interrupt_saved` and `after_resume` real-worker `SIGKILL` crash tests in `tests/crash/harness.py` and `tests/crash/test_crash_recovery.py`
   - Break test: temporarily removed `if action_row.args_hash != args_hash: raise ArgsHashMismatchError(...)` in `src/saferun/approvals.py`; failed `tests/test_approvals.py::test_decide_refusals_raise_specific_errors_and_change_nothing` and `tests/test_approvals.py::test_devtools_agent_all_skips_active_runs_and_pending_approve_reject_cli` (`IntegrityError` / `fk_approvals_action_args_hash` instead of `ArgsHashMismatchError`; `2 failed, 9 deselected in 4.43s`); restored
   - Verified after last code change: `uv run pytest -v` (`309 passed, 4 warnings in 372.03s (0:06:12)`), `uv run ruff check .` (`All checks passed!`), `uv run ruff format --check .` (`43 files already formatted`), and `bash scripts/verify_step1.sh` (all checks passed, `postgres alembic_version -> 0003`, worker healthy)
+- Step 7 part 2 (optional Gemini LLM provider, separate retry caps, `llm-check`, `demo_reset.sh`):
+  - Added `google-genai==3.12.0` via `uv add google-genai` (also installed `google-auth==2.63.7`, `cryptography==51.0.1`, `cffi==2.1.1`, `pyasn1==0.6.5`, `pyasn1-modules==0.4.2`, `pycparser==3.12`; `tenacity` moved `9.2.1 -> 9.1.4`)
+  - Verified installed `google-genai==3.12.0` source directly (no network):
+    - `GOOGLE_AI_API_DEFAULT_VERSION = 'v1'` (`_api_client.py:157, 1325-1329`)
+    - `HttpOptions.timeout` is in milliseconds (`types.py:3133-3135`), converted to seconds by `get_timeout_in_seconds()` (`_api_client.py:384-394`), forwarded to `X-Server-Timeout` (`_api_client.py:2075`) and `_httpx_client.build_request(..., timeout=http_request.timeout)` (`_api_client.py:2137`)
+    - `HttpRetryOptions(attempts=1)` disables SDK retries (`types.py:3060-3064`, `_api_client.py:802-816, 1412, 1437, 2163`; verified `client._api_client._retry.stop.max_attempt_number == 1`)
+    - API key sent via `x-goog-api-key` header (`_api_client.py:1347`); client transport is `SyncHttpx2Client` (`httpx2`)
+    - `response_json_schema` supports standard JSON Schema including `additionalProperties`, `anyOf`, `enum`, `properties`, `required` (`types.py:7132-7149`, `models.py:1314-1319`)
+  - Verified installed `arq==0.28.0` retry/reconciler interaction directly:
+    - `Retry(defer=...)` adjusts score via `incr_score = e.defer_score + (timestamp_ms() - score)` and `zincrby` (`arq/worker.py:616-617, 708`); worker skips jobs with `score > timestamp_ms()` (`arq/worker.py:455`)
+    - `arq:job:{job_id}` TTL is `score - enqueue_time_ms + 86_400_000` (`arq/connections.py:170`, `arq/constants.py:18`) and `arq:retry:{job_id}` TTL is `88400s` (`arq/worker.py:483`), so `enqueue_run()` returns `None` while deferred (`arq/connections.py:158`) and reconciler does not duplicate or bypass the delay
+    - `WorkerSettings.max_tries = 10` covers all 8 rate-limit attempts (`job_try = 1..8 <= 10`) and worst-case `2` unavailable + `8` rate-limit attempts (`10 <= 10`); exhausted runs enter `failed` permanently so the reconciler never selects them
+  - Updated `src/saferun/llm.py`: added `GeminiLLM`, `LLMConfig`, `LLMError` hierarchy (`LLMUnavailable`, `LLMRateLimited`, `LLMAuthError`, `LLMSafetyBlocked`, `LLMRequestError`, keeping `InvalidLLMOutput`), `get_llm_config()`, `validate_llm_config()`, `compute_llm_retry_defer_seconds()`, `redact_secret()`, email redaction in outbound ticket payload, strict JSON parsing rejecting `NaN`/`Infinity`, separated `system_instruction` and minimal untrusted JSON payload (`ticket.{subject,body,order_ref}` + `customer_orders`, no `customer_id`, `ticket.id`, email, or secrets), no `tools`, `AutomaticFunctionCallingConfig(disable=True)`, default `GEMINI_MODEL=gemini-3.5-flash-lite`, `LLM_TIMEOUT_SECONDS=15`, `LLM_MAX_ATTEMPTS=3` (unavailable only), `LLM_RATE_LIMIT_MAX_ATTEMPTS=8` (429 only, delays 30s..120s), `HttpOptions(timeout=ms, retry_options=HttpRetryOptions(attempts=1))`, default API version (`v1`), and `raise ... from None` to cut off chained SDK tracebacks
+  - Updated `src/saferun/agent.py`: separate PostgreSQL-backed fenced attempt counting for `plan.llm_unavailable` (`LLM_MAX_ATTEMPTS=3`) and `plan.llm_rate_limited` (`LLM_RATE_LIMIT_MAX_ATTEMPTS=8`), emitting `plan.llm_failed` (`needs_attention: true`) on exhaustion; permanent `plan.llm_blocked`, `plan.llm_auth_error`, `plan.llm_failed`, and `plan.invalid_output` events all carry `needs_attention: true` and are recognized in `_has_existing_plan()` as returning `"failed"`; catches `InvalidLLMOutput` from `llm_client.propose()` directly in `propose_node` (fixed during testing when empty/`MAX_TOKENS`/no-candidates responses raised before `parse_llm_proposal`)
+  - Updated `src/saferun/executor.py`: added optional `retry_defer_s: float | None = None` on `PlannerResult` and `RunProcessResult` and forwarded it on `retry`
+  - Updated `src/saferun/worker.py`: `startup()` validates LLM config and creates/caches `ctx["llm"]` (failing fast when `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` is missing), `shutdown()` closes owned client if supported, `process_run_job()` uses `result.retry_defer_s` when provided
+  - Updated `src/saferun/devtools.py`: added `llm-check` command (`run_llm_check`, built-in synthetic ticket, prints `provider`, `model`, parsed JSON, zero DB/Redis calls)
+  - Updated `compose.yaml` (`worker.environment` only: `GEMINI_MODEL`, `GEMINI_API_KEY`, `LLM_TIMEOUT_SECONDS`, `LLM_MAX_ATTEMPTS`, `LLM_RATE_LIMIT_MAX_ATTEMPTS`; `LLM_PROVIDER` already default `fake`) and `.env.example` (added `GEMINI_MODEL=gemini-3.5-flash-lite` and empty `GEMINI_API_KEY=`)
+  - Created executable `scripts/demo_reset.sh` (`down -v --remove-orphans`, `up -d --build --wait`, `api python -m saferun.seed`, `ps`; does not source `.env` or print `GEMINI_API_KEY`)
+  - Added `tests/test_gemini_llm.py` (50 tests, mocked Gemini client, never reads `.env`, never touches network): config/startup validation, compose key isolation, SDK `timeout` ms + `attempts=1` + default `v1` assertions, valid output with no tools/separated prompt/no emails or secrets, all failure cases (timeout/`408`/`504`, `5xx`, `429` with/without `Retry-After`, `401`/`403`/`400 API_KEY_INVALID`, other `4xx`, safety blocks, invalid/empty/truncated/`NaN` JSON, schema violations), separate `3`/`8` caps + reconciler ignoring `failed`, crash after `plan.llm_failed` before `release`, real ARQ worker + Redis test running all 8 deferred 429 attempts with aggressive reconciler (`stale_seconds=0.2 < defer_s=0.55`) verifying gaps and no requeue after failure, key absence across logs/exceptions/tracebacks/DB/checkpoints, crash resume keeping LLM calls at 1 (and pre-saved actions at 0), malicious response stopped by policy, `llm-check` with fake/mocked Gemini/missing key/bogus DB URL, and `scripts/demo_reset.sh` syntax/safety check
+  - Verification (note: host ports `5433` and `8000` were occupied by unrelated `paysentinel` containers, left untouched; pytest ran against isolated temporary `--rm` `postgres:18` containers on `55432`/`55433` and `redis:8` on `56379`):
+    - `uv run ruff check .` (`All checks passed!`)
+    - `uv run ruff format --check .` (`44 files already formatted`)
+    - `LLM_PROVIDER=fake uv run python -m saferun.devtools llm-check` (exit 0, printed `provider: "fake"`, `model: "fake"`, `intent: "refund"`, `amount_cents: 2000`)
+    - `uv run pytest -v tests/test_gemini_llm.py` (`50 passed, 1 warning in 12.83s`)
+    - Full `uv run pytest -v` (`359 passed, 5 warnings in 388.17s (0:06:28)`)
+  - Live verification (run by the user):
+    - `llm-check` passed for `fake` and `gemini` (`gemini-3.5-flash-lite`).
+    - Real Gemini `agent-all`, 11 tickets: 6 `completed`, 3 `waiting_approval`, 2 `rejected`. Events: `plan.saved` 7, `plan.no_action` 2, `plan.rejected` 2, `plan.llm_unavailable` 2. Operations: 4 refunds (sum 15000, max 5000), 6 emails, no order actioned twice. The real key appeared 0 times in worker logs.
+    - Invalid key: 11 `failed`, 11 `plan.llm_auth_error`, 0 operations.
+    - `scripts/demo_reset.sh` ran successfully.
 
 ## Open items
-- Step 7 part 2: real free-tier LLM provider.
 - Step 8: FastAPI HTTP API, authentication (supplying `decided_by` to `approvals.decide`), SSE with reconnect, and rate limits.
 - Step 9: Demo timeouts — ARQ's `in_progress_timeout_s` recovery is `70s` at the default `JOB_TIMEOUT_SECONDS=60`; tune/document demo timeouts for the live crash demo UI.
+- Step 10: Measure intent accuracy — in the live Gemini `agent-all` run, Gemini returned `no_action` for 2 tickets, unlike the fake run.
 
 ## Image tags
 - App base image: `python:3.12-slim`
@@ -196,6 +227,10 @@ Step 7 part 1: Human approval, LangGraph interrupt/resume, and devtools approval
 - Did not inspect built image layers/contents to prove `.env` was excluded from the build context beyond verifying `.dockerignore` patterns.
 - `uq_orders_id_customer_price` and `uq_actions_id_args_hash` cannot be directly violated via duplicate rows without hitting `pk_orders` / `pk_actions` first; their definitions are asserted via `pg_constraint`, and enforcement is exercised through `fk_actions_order_customer_price` and `fk_approvals_action_args_hash`.
 - Full `docker compose down` / `up` persistence with seeded rows has not been tested explicitly (though `saferun-postgres-1` retained revision `0001` across the second `up -d --build --wait`).
+- Gemini model availability: user checked Google's model page and confirmed `gemini-3.5-flash-lite` is **Stable**. Free-tier/structured-output status and rejection of custom `temperature`/`top_p`/`top_k`: **from search summaries, NOT VERIFIED** directly against opened `ai.google.dev` pages.
+- Gemini free-tier rate limits for `gemini-3.5-flash-lite`: user checked their AI Studio dashboard and saw **15 RPM, 250K TPM, 500 RPD** (specific to their project; no official static numeric table verified).
+- Gemini free-tier data-use terms (unpaid services product/model improvement and human review, plus EEA/CH/UK exceptions): **from search summaries, NOT VERIFIED** verbatim from opened `ai.google.dev/gemini-api/terms`.
+- Latest `google-genai` version on PyPI beyond `3.12.0`: resolved and locked to `3.12.0` by `uv add google-genai` on 2026-12-27.
 
 ## Known issues / problems
 - `uv run pytest -v` emits a `StarletteDeprecationWarning` from `fastapi/testclient.py:1`: `Using \`httpx\` with \`starlette.testclient\` is deprecated; install \`httpx2\` instead.`
