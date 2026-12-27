@@ -774,16 +774,25 @@ def test_redis_down_responds_202_quickly_and_reconciler_recovers_run(
     redis_url: str,
     operator_hash: str,
 ) -> None:
+    app_live = create_app(
+        engine=app_engine,
+        settings=_make_settings(operator_hash, demo_mode=True),
+        redis_url=redis_url,
+    )
+    visitor_live, _ = _new_visitor(app_live)
+    visitor_token = _cookie_value(visitor_live)
+    tid = visitor_live.post(
+        "/demo/tickets", json={"scenario": "small_refund"}, headers=CSRF_HEADERS
+    ).json()["ticket_id"]
+
     closed_port = _find_unused_local_port()
     app = create_app(
         engine=app_engine,
         settings=_make_settings(operator_hash, demo_mode=True),
         redis_url=f"redis://127.0.0.1:{closed_port}/0",
     )
-    visitor, _ = _new_visitor(app)
-    tid = visitor.post(
-        "/demo/tickets", json={"scenario": "small_refund"}, headers=CSRF_HEADERS
-    ).json()["ticket_id"]
+    visitor = TestClient(app)
+    visitor.cookies.set(SESSION_COOKIE_NAME, visitor_token)
 
     t0 = time.monotonic()
     resp = visitor.post(f"/tickets/{tid}/runs", headers=CSRF_HEADERS)
@@ -815,15 +824,19 @@ def test_redis_down_responds_202_quickly_and_reconciler_recovers_run(
     t_srv = threading.Thread(target=_accept_and_hang, daemon=True)
     t_srv.start()
     try:
+        visitor_hang_live, _ = _new_visitor(app_live)
+        visitor_hang_token = _cookie_value(visitor_hang_live)
+        tid_hang = visitor_hang_live.post(
+            "/demo/tickets", json={"scenario": "small_refund"}, headers=CSRF_HEADERS
+        ).json()["ticket_id"]
+
         app_hang = create_app(
             engine=app_engine,
             settings=_make_settings(operator_hash, demo_mode=True),
             redis_url=f"redis://127.0.0.1:{hang_port}/0",
         )
-        visitor_hang, _ = _new_visitor(app_hang)
-        tid_hang = visitor_hang.post(
-            "/demo/tickets", json={"scenario": "small_refund"}, headers=CSRF_HEADERS
-        ).json()["ticket_id"]
+        visitor_hang = TestClient(app_hang)
+        visitor_hang.cookies.set(SESSION_COOKIE_NAME, visitor_hang_token)
         t1 = time.monotonic()
         hang_resp = visitor_hang.post(f"/tickets/{tid_hang}/runs", headers=CSRF_HEADERS)
         hang_elapsed = time.monotonic() - t1

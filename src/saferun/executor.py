@@ -13,6 +13,7 @@ from sqlalchemy import Engine, text
 
 from saferun import crashpoints
 from saferun.db import make_engine
+from saferun.demo_crash import maybe_crash_after_refund
 from saferun.leases import Lease, StaleLease, acquire, record_run_event, release, renew
 from saferun.ledger import (
     ActionRecord,
@@ -390,6 +391,14 @@ async def process_run(
 
                 if stale_event.is_set():
                     return RunProcessResult(acquired=True, stale_lease=True)
+
+                if action.type == "refund" and outcome == "succeeded":
+                    await asyncio.to_thread(
+                        maybe_crash_after_refund,
+                        db_engine,
+                        lease,
+                        action_id=action.id,
+                    )
 
                 finished = await asyncio.to_thread(
                     finish_execution,

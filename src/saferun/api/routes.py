@@ -10,7 +10,6 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, StrictStr
 from sqlalchemy import Engine, text
 
@@ -24,6 +23,13 @@ from saferun.api.auth import (
     require_demo_mode,
     require_session,
     require_visitor,
+)
+from saferun.api.passwords import hash_session_token
+from saferun.api.ratelimit import (
+    SlotReleasingStreamingResponse,
+    enforce_write_rate_limit,
+    get_rate_limit_settings,
+    get_sse_stream_limiter,
 )
 from saferun.api.sse import (
     INVALID_LAST_EVENT_ID_DETAIL,
@@ -45,6 +51,10 @@ from saferun.approvals import (
     RunNotWaitingApprovalError,
     decide,
 )
+from saferun.demo_crash import (
+    RunNotWaitingApprovalError as CrashRunNotWaitingApprovalError,
+)
+from saferun.demo_crash import arm_demo_crash
 from saferun.runs import start_or_get_ticket_run, try_enqueue_run
 
 DEMO_TICKET_LIMIT = 5
@@ -133,6 +143,12 @@ class ActionDecisionRequest(BaseModel):
 class ActionDecisionResponse(BaseModel):
     run_id: str
     status: str
+
+
+class DemoCrashResponse(BaseModel):
+    run_id: str
+    status: str
+    armed: bool
 
 
 class RunActionResponse(BaseModel):
@@ -592,6 +608,9 @@ async def create_demo_ticket(
     session: Annotated[AuthSession, Depends(require_visitor)],
 ) -> DemoTicketResponse:
     response.headers["Cache-Control"] = "no-store"
+    await enforce_write_rate_limit(
+        request, raw_token=request.cookies.get(SESSION_COOKIE_NAME) or ""
+    )
     engine = get_db_engine(request)
     try:
         ticket_id = await asyncio.to_thread(
@@ -657,6 +676,9 @@ async def start_ticket_run(
     session: Annotated[AuthSession, Depends(require_session)],
 ) -> RunStartResponse:
     response.headers["Cache-Control"] = "no-store"
+    await enforce_write_rate_limit(
+        request, raw_token=request.cookies.get(SESSION_COOKIE_NAME) or ""
+    )
     engine = get_db_engine(request)
     result = await asyncio.to_thread(
         start_or_get_ticket_run,
@@ -691,6 +713,9 @@ async def decide_action(
     session: Annotated[AuthSession, Depends(require_session)],
 ) -> ActionDecisionResponse:
     response.headers["Cache-Control"] = "no-store"
+    await enforce_write_rate_limit(
+        request, raw_token=request.cookies.get(SESSION_COOKIE_NAME) or ""
+    )
     engine = get_db_engine(request)
     try:
         result = await asyncio.to_thread(
@@ -747,6 +772,46 @@ async def decide_action(
     return ActionDecisionResponse(run_id=str(result.run_id), status="queued")
 
 
+@api_router.post(
+    "/runs/{run_id}/crash",
+    response_model=DemoCrashResponse,
+    responses={200: {"model": DemoCrashResponse}, 202: {"model": DemoCrashResponse}},
+    dependencies=[Depends(require_demo_mode)],
+)
+async def arm_run_crash(
+    run_id: UUID,
+    request: Request,
+    response: Response,
+    session: Annotated[AuthSession, Depends(require_visitor)],
+) -> DemoCrashResponse:
+    response.headers["Cache-Control"] = "no-store"
+    await enforce_write_rate_limit(
+        request, raw_token=request.cookies.get(SESSION_COOKIE_NAME) or ""
+    )
+    engine = get_db_engine(request)
+    try:
+        result = await asyncio.to_thread(
+            arm_demo_crash,
+            engine,
+            run_id,
+            owner_subject=session.subject,
+        )
+    except CrashRunNotWaitingApprovalError:
+        raise HTTPException(
+            status_code=409,
+            detail=RUN_NOT_WAITING_APPROVAL_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=RUN_NOT_FOUND_DETAIL,
+            headers={"Cache-Control": "no-store"},
+        )
+    response.status_code = 200 if result.already_armed else 202
+    return DemoCrashResponse(run_id=str(result.run_id), status=result.status, armed=True)
+
+
 @api_router.get("/runs/{run_id}", response_model=RunDetailResponse)
 async def get_run_detail(
     run_id: UUID,
@@ -771,7 +836,7 @@ async def stream_run_events_endpoint(
     run_id: UUID,
     request: Request,
     session: Annotated[AuthSession, Depends(require_session)],
-) -> StreamingResponse:
+) -> SlotReleasingStreamingResponse:
     try:
         last_id = parse_last_event_id(request.headers.getlist("last-event-id"))
     except ValueError:
@@ -802,8 +867,11 @@ async def stream_run_events_endpoint(
             headers={"Cache-Control": "no-store"},
         )
 
+    limiter = get_sse_stream_limiter(request)
+    rate_limit_settings = get_rate_limit_settings(request)
+    slot = limiter.acquire(hash_session_token(raw_token), rate_limit_settings)
     sse_settings = get_sse_settings(request)
-    return StreamingResponse(
+    return SlotReleasingStreamingResponse(
         stream_run_events(
             request=request,
             engine=engine,
@@ -814,6 +882,7 @@ async def stream_run_events_endpoint(
             initial_snapshot=initial_snapshot,
             sse_settings=sse_settings,
         ),
+        slot=slot,
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )

@@ -30,6 +30,7 @@ from saferun.executor import PlannerResult
 from saferun.leases import Lease, _insert_run_event, assert_lease, record_run_event
 from saferun.ledger import ActionProposal, save_plan
 from saferun.llm import (
+    FakeLLM,
     InvalidLLMOutput,
     LLMAuthError,
     LLMClient,
@@ -74,6 +75,23 @@ def _parse_uuid_or_none(value: str | None) -> UUID | None:
         return UUID(value.strip())
     except ValueError:
         return None
+
+
+def _is_visitor_owned_run(engine: Engine, run_id: UUID) -> bool:
+    """Return True if the run's ticket has a non-null owner_subject in PostgreSQL."""
+    with engine.connect() as conn:
+        owner_subject = conn.execute(
+            text(
+                """
+                SELECT t.owner_subject
+                FROM runs r
+                JOIN tickets t ON t.id = r.ticket_id
+                WHERE r.id = :run_id
+                """
+            ),
+            {"run_id": run_id},
+        ).scalar_one()
+    return owner_subject is not None
 
 
 def _has_existing_plan(engine: Engine, run_id: UUID) -> str | None:
@@ -333,7 +351,11 @@ def plan_run(
                 graph.invoke(Command(resume=payload), config=config, durability="sync")
         return PlannerResult(status="ready")
 
-    llm_client = llm if llm is not None else get_llm_provider()
+    # Always decide FakeLLM vs real LLM from PostgreSQL, never job arguments or request data.
+    if _is_visitor_owned_run(engine, lease.run_id):
+        llm_client: LLMClient = FakeLLM()
+    else:
+        llm_client = llm if llm is not None else get_llm_provider()
 
     def load_ticket_node(state: AgentState) -> dict[str, Any]:
         del state

@@ -56,7 +56,9 @@ from tests.crash.harness import (
     APP_TEST_DB_NAME,
     REPO_ROOT,
     ensure_and_reset_db,
+    flush_redis,
     resolve_app_test_db_url,
+    resolve_test_redis_url,
 )
 
 CSRF_HEADERS = {CSRF_HEADER_NAME: CSRF_HEADER_VALUE}
@@ -87,7 +89,13 @@ def app_engine() -> Iterator[Engine]:
 
 
 @pytest.fixture(autouse=True)
-def _clean_auth_sessions(app_engine: Engine) -> Iterator[None]:
+def _clean_auth_sessions(
+    app_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    redis_url = resolve_test_redis_url()
+    monkeypatch.setenv("REDIS_URL", redis_url)
+    flush_redis(redis_url)
     with app_engine.begin() as conn:
         conn.execute(text("TRUNCATE TABLE auth_sessions"))
     try:
@@ -95,6 +103,7 @@ def _clean_auth_sessions(app_engine: Engine) -> Iterator[None]:
     finally:
         with app_engine.begin() as conn:
             conn.execute(text("TRUNCATE TABLE auth_sessions"))
+        flush_redis(redis_url)
 
 
 @pytest.fixture(scope="module")
@@ -597,6 +606,7 @@ def test_require_operator_rejects_visitor_on_test_only_app(
         "/tickets/{ticket_id}/runs",
         "/actions/{action_id}/decision",
         "/runs/{run_id}",
+        "/runs/{run_id}/crash",
         "/runs/{run_id}/events",
         "/ledger",
     }
@@ -854,8 +864,7 @@ def test_auth_settings_defaults_and_compose_api_only() -> None:
         load_auth_settings({"OPERATOR_USERNAME": "   "})
 
     compose = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text())
-    expected_api_vars = {
-        "DEMO_MODE": "${DEMO_MODE:-false}",
+    expected_api_only_vars = {
         "OPERATOR_USERNAME": "${OPERATOR_USERNAME:-operator}",
         "OPERATOR_PASSWORD_HASH": "${OPERATOR_PASSWORD_HASH:-}",
         "COOKIE_SECURE": "${COOKIE_SECURE:-false}",
@@ -864,11 +873,15 @@ def test_auth_settings_defaults_and_compose_api_only() -> None:
     }
     for service_name, service_cfg in compose["services"].items():
         env = service_cfg.get("environment") or {}
+        if service_name in ("api", "worker"):
+            assert env["DEMO_MODE"] == "${DEMO_MODE:-false}"
+        else:
+            assert "DEMO_MODE" not in env, f"{service_name} must not receive DEMO_MODE"
         if service_name == "api":
-            for key, expected in expected_api_vars.items():
+            for key, expected in expected_api_only_vars.items():
                 assert env[key] == expected
         else:
-            for key in expected_api_vars:
+            for key in expected_api_only_vars:
                 assert key not in env, f"{service_name} must not receive {key}"
 
 

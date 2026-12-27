@@ -95,3 +95,8 @@ All rules are enforced in code and/or database constraints, never only in prompt
 ## Live events
 - Run events are streamed with SSE, read from PostgreSQL, with the same ownership rules as other reads.
 - Reconnecting with Last-Event-ID must neither lose nor repeat events.
+
+## Public demo protection
+- Visitor-owned tickets always use the fake LLM. The real LLM is only for operator data.
+- Login, demo session creation, writes and SSE streams are rate limited.
+- Crash button: visitor's own run while it is waiting_approval. The worker process exits after the payment service accepts the refund and before the result is saved. It fires at most once per run and at most once per 60 seconds globally.

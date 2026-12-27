@@ -1373,6 +1373,29 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     cfg = _alembic_config()
     assert make_url(os.environ["DATABASE_URL"]) == test_db_url
 
+    command.downgrade(cfg, "0005")
+    with engine.connect() as check_conn:
+        version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        assert version == "0005"
+        crash_cols = list(
+            check_conn.execute(
+                text(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = 'runs'
+                      AND column_name IN ('crash_armed_at', 'crash_fired_at')
+                    """
+                )
+            ).scalars()
+        )
+        assert crash_cols == []
+        crash_idx = check_conn.execute(
+            text("SELECT to_regclass('public.ix_runs_crash_fired_at')")
+        ).scalar()
+        assert crash_idx is None
+
     command.downgrade(cfg, "0004")
     with engine.connect() as check_conn:
         version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
@@ -1524,7 +1547,29 @@ def test_upgrade_downgrade_base_upgrade_again(test_db_url: URL, engine: Engine) 
     command.upgrade(cfg, "head")
     with engine.connect() as check_conn:
         version = check_conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert version == "0005"
+        assert version == "0006"
+        crash_cols_info = {
+            row.column_name: (row.data_type, row.is_nullable)
+            for row in check_conn.execute(
+                text(
+                    """
+                    SELECT column_name, data_type, is_nullable
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = 'runs'
+                      AND column_name IN ('crash_armed_at', 'crash_fired_at')
+                    """
+                )
+            ).all()
+        }
+        assert crash_cols_info == {
+            "crash_armed_at": ("timestamp with time zone", "YES"),
+            "crash_fired_at": ("timestamp with time zone", "YES"),
+        }
+        crash_idx = check_conn.execute(
+            text("SELECT to_regclass('public.ix_runs_crash_fired_at')")
+        ).scalar()
+        assert crash_idx == "ix_runs_crash_fired_at"
         owner_col = check_conn.execute(
             text(
                 """

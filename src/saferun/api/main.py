@@ -12,6 +12,7 @@ from saferun.api.auth import (
     load_auth_settings,
     warn_if_operator_hash_unusable,
 )
+from saferun.api.ratelimit import RateLimitSettings, SSEStreamLimiter
 from saferun.api.routes import api_router
 from saferun.api.sse import SSESettings
 
@@ -22,6 +23,7 @@ def create_app(
     settings: AuthSettings | None = None,
     redis_url: str | None = None,
     sse_settings: SSESettings | None = None,
+    rate_limit_settings: RateLimitSettings | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -44,6 +46,9 @@ def create_app(
     app.state.auth_settings = settings
     app.state.redis_url = redis_url
     app.state.sse_settings = sse_settings
+    app.state.rate_limit_settings = rate_limit_settings
+    app.state.sse_stream_limiter = SSEStreamLimiter()
+    app.state.sse_stream_limiter_lock = threading.Lock()
     app.add_middleware(CSRFMiddleware)
 
     @app.get("/health")

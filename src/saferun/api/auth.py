@@ -28,6 +28,10 @@ from saferun.api.passwords import (
     parse_password_hash,
     verify_password_parsed,
 )
+from saferun.api.ratelimit import (
+    enforce_demo_session_rate_limit,
+    enforce_login_rate_limit,
+)
 from saferun.db import make_engine
 
 logger = logging.getLogger(__name__)
@@ -178,8 +182,18 @@ class SanitizedValidationRoute(APIRoute):
 
     def get_route_handler(self) -> Callable[[Request], Any]:
         original_handler = super().get_route_handler()
+        is_login_route = self.path == "/auth/login" and "POST" in self.methods
 
         async def sanitized_handler(request: Request) -> Response:
+            if is_login_route:
+                try:
+                    await enforce_login_rate_limit(request)
+                except HTTPException as exc:
+                    return JSONResponse(
+                        status_code=exc.status_code,
+                        content={"detail": exc.detail},
+                        headers=dict(exc.headers or {}),
+                    )
             try:
                 return await original_handler(request)
             except RequestValidationError as exc:
@@ -443,6 +457,8 @@ async def demo(request: Request, response: Response) -> dict[str, str]:
         existing = await asyncio.to_thread(get_active_session, engine, presented_token)
         if existing is not None:
             return {"subject": existing.subject, "role": existing.role}
+
+    await enforce_demo_session_rate_limit(request)
 
     subject = f"visitor:{uuid.uuid4()}"
     new_token = await asyncio.to_thread(

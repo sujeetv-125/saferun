@@ -33,6 +33,7 @@ from saferun.api.auth import (
 )
 from saferun.api.main import create_app
 from saferun.api.passwords import hash_password, hash_session_token
+from saferun.api.ratelimit import RateLimitSettings
 from saferun.api.sse import (
     DEFAULT_SSE_HEARTBEAT_SECONDS,
     DEFAULT_SSE_MAX_DURATION_SECONDS,
@@ -1173,6 +1174,7 @@ def test_thirty_open_streams_leave_health_and_reads_responsive(
                 heartbeat_seconds=15.0,
                 max_duration_seconds=30.0,
             ),
+            rate_limit_settings=RateLimitSettings(sse_streams_per_session=35),
         )
         with _LiveUvicornServer(app) as server:
             with _new_sync_operator(server.base_url) as operator:
