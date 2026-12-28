@@ -68,16 +68,17 @@ export default function App() {
   const [crashNotice, setCrashNotice] = useState<string | null>(null);
 
   const selectedRunRef = useRef<string | null>(null);
-  useEffect(() => {
-    selectedRunRef.current = selectedRunId;
-  }, [selectedRunId]);
+  const setActiveRunId = useCallback((nextRunId: string | null) => {
+    selectedRunRef.current = nextRunId;
+    setSelectedRunId(nextRunId);
+  }, []);
 
   const resetWorkspace = useCallback(() => {
     setTickets([]);
     setLedger([]);
     setLedgerError(null);
     setSelectedTicketId(null);
-    setSelectedRunId(null);
+    setActiveRunId(null);
     setRunDetail(null);
     setRunError(null);
     setPaymentsState({ kind: "idle" });
@@ -86,7 +87,7 @@ export default function App() {
     setActionError(null);
     setGuideDismissed(false);
     setConfirmedCrashRunIds([]);
-  }, []);
+  }, [setActiveRunId]);
 
   const handleSessionExpired = useCallback(() => {
     setSession(null);
@@ -388,7 +389,7 @@ export default function App() {
     try {
       const { ticket_id: ticketId } = await createDemoTicket(scenario);
       setSelectedTicketId(ticketId);
-      setSelectedRunId(null);
+      setActiveRunId(null);
       setRunDetail(null);
       setRunError(null);
       setPaymentsState({ kind: "idle" });
@@ -408,11 +409,11 @@ export default function App() {
 
   const selectRun = (runId: string, ticketId: string | null) => {
     setSelectedTicketId(ticketId);
-    if (runId === selectedRunId) {
+    if (runId === selectedRunRef.current) {
       void refreshRun(runId);
       return;
     }
-    setSelectedRunId(runId);
+    setActiveRunId(runId);
     setRunDetail(null);
     setRunError(null);
     setDecisionNotice(null);
@@ -428,7 +429,7 @@ export default function App() {
       selectRun(ticket.latest_run_id, ticket.id);
       return;
     }
-    setSelectedRunId(null);
+    setActiveRunId(null);
     setRunDetail(null);
     setDecisionNotice(null);
     setCrashNotice(null);
@@ -442,6 +443,7 @@ export default function App() {
     setStartingTicketId(ticket.id);
     try {
       const started = await startTicketRun(ticket.id);
+      const isNewRun = started.run_id !== selectedRunRef.current;
       selectRun(started.run_id, ticket.id);
       setTickets((prev) =>
         prev.map((item) =>
@@ -450,7 +452,9 @@ export default function App() {
             : item,
         ),
       );
-      await refreshRun(started.run_id);
+      if (isNewRun) {
+        void refreshLedger();
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleSessionExpired();
@@ -689,7 +693,7 @@ export default function App() {
                 recordConfirmedCrash(selectedRunId, displayedEvents);
               }
               setSelectedTicketId(null);
-              setSelectedRunId(null);
+              setActiveRunId(null);
               setRunDetail(null);
               setRunError(null);
               setPaymentsState({ kind: "idle" });

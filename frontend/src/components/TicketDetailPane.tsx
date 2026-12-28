@@ -105,7 +105,14 @@ export function TicketDetailPane({
       ? (runDetail.actions.find((action) => action.id === pendingApproval.action_id) ?? null)
       : null;
 
-  const canArmCrash = role === "visitor" && displayedStatus === "waiting_approval";
+  const runDetailReady =
+    runDetail !== null &&
+    runDetail.id === selectedRunId &&
+    runDetail.status === "waiting_approval";
+  const canArmCrash =
+    role === "visitor" &&
+    displayedStatus === "waiting_approval" &&
+    runDetailReady;
 
   const crashControlContent = (compact: boolean) => (
     <section

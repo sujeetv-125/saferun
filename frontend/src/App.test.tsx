@@ -995,4 +995,241 @@ describe("SafeRun frontend", () => {
     await user.click(within(guide).getByRole("button", { name: "Dismiss guide" }));
     expect(screen.queryByRole("region", { name: "Demo guide" })).not.toBeInTheDocument();
   });
+
+  it("waits for runDetail before showing Arm crash demo after Start run and sends crash POST on click", async () => {
+    const user = userEvent.setup();
+    const ticket: Ticket = {
+      id: "t-race-start",
+      customer_id: "c-race",
+      subject: "Refund request for Noise-Cancelling Headphones",
+      body: "My headphones arrived defective. Please refund $90.00.",
+      order_ref: "ord-race",
+      order_product_name: "Noise-Cancelling Headphones",
+      order_price_cents: 9000,
+      order_delivered_at: "2026-12-24T12:00:00Z",
+      owner_subject: "visitor:1",
+      created_at: "2026-12-27T12:00:00Z",
+      latest_run_id: null,
+      latest_run_status: null,
+    };
+    const pendingGetRunResolvers: Array<(resp: Response) => void> = [];
+    let getRunCalls = 0;
+    let crashPosts = 0;
+    let runEvents: Array<{ id: number; type: string; created_at: string }> = [];
+
+    const makeRunDetail = () => ({
+      id: "r-race-start",
+      ticket_id: ticket.id,
+      status: "waiting_approval",
+      created_at: "2026-12-27T12:00:00Z",
+      updated_at: "2026-12-27T12:00:01Z",
+      events: runEvents,
+      actions: [
+        {
+          id: "act-race-start",
+          type: "refund",
+          amount_cents: 9000,
+          status: "awaiting_approval",
+          created_at: "2026-12-27T12:00:00Z",
+          updated_at: "2026-12-27T12:00:01Z",
+        },
+      ],
+      pending_approval: {
+        action_id: "act-race-start",
+        args_hash: "hash-race-start",
+        args: { order_id: "ord-race", amount_cents: 9000 },
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/auth/me") {
+        return jsonResponse({ subject: "visitor:1", role: "visitor" });
+      }
+      if (url === "/tickets" && method === "GET") {
+        return jsonResponse([ticket]);
+      }
+      if (url === "/ledger" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === `/tickets/${ticket.id}/runs` && method === "POST") {
+        return jsonResponse({ run_id: "r-race-start", status: "waiting_approval" }, 202);
+      }
+      if (url === "/runs/r-race-start" && method === "GET") {
+        getRunCalls += 1;
+        if (crashPosts === 0) {
+          return new Promise<Response>((resolve) => {
+            pendingGetRunResolvers.push(resolve);
+          });
+        }
+        return jsonResponse(makeRunDetail());
+      }
+      if (url === "/runs/r-race-start/payments" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/runs/r-race-start/crash" && method === "POST") {
+        crashPosts += 1;
+        runEvents = [{ id: 1, type: "demo.crash_armed", created_at: "2026-12-27T12:00:02Z" }];
+        return jsonResponse({ run_id: "r-race-start", status: "waiting_approval", armed: true }, 202);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const inbox = await screen.findByRole("navigation", { name: "Ticket inbox" });
+    await user.click(await within(inbox).findByRole("button", { name: /Noise-Cancelling Headphones/ }));
+    await user.click(await screen.findByRole("button", { name: "Start run" }));
+
+    await waitFor(() => expect(getRunCalls).toBeGreaterThanOrEqual(1));
+    // While GET /runs/{id} is pending, Arm crash demo must not mount outside Approval needed.
+    expect(screen.queryByRole("button", { name: "Arm crash demo" })).not.toBeInTheDocument();
+
+    // Only one initial GET /runs/{id} should be issued (no duplicate racing fetch).
+    expect(getRunCalls).toBe(1);
+
+    // Resolve GET /runs/{id}; button mounts once inside Approval needed.
+    act(() => {
+      for (const resolve of pendingGetRunResolvers) {
+        resolve(jsonResponse(makeRunDetail()));
+      }
+    });
+
+    const approval = await screen.findByRole("region", { name: "Approval needed" });
+    const crashBtn = within(approval).getByRole("button", { name: "Arm crash demo" });
+    await user.click(crashBtn);
+
+    const guide = screen.getByRole("region", { name: "Demo guide" });
+    await waitFor(() => {
+      expect(crashPosts).toBe(1);
+      expect(within(guide).getAllByRole("listitem")[1]).toHaveTextContent("Done");
+      expect(within(guide).getAllByRole("listitem")[2]).toHaveAttribute("aria-current", "step");
+    });
+  });
+
+  it("waits for refreshed runDetail before showing Arm crash demo when SSE status arrives first", async () => {
+    const user = userEvent.setup();
+    const ticket: Ticket = {
+      id: "t-race-sse",
+      customer_id: "c-race",
+      subject: "Refund request for Noise-Cancelling Headphones",
+      body: "My headphones arrived defective. Please refund $90.00.",
+      order_ref: "ord-race-sse",
+      order_product_name: "Noise-Cancelling Headphones",
+      order_price_cents: 9000,
+      order_delivered_at: "2026-12-24T12:00:00Z",
+      owner_subject: "visitor:1",
+      created_at: "2026-12-27T12:00:00Z",
+      latest_run_id: "r-race-sse",
+      latest_run_status: "running",
+    };
+    let resolveWaitingRun: ((resp: Response) => void) | null = null;
+    let initialRunLoaded = false;
+    let phase: "running" | "waiting_pending" | "armed" = "running";
+    let crashPosts = 0;
+
+    const waitingDetail = (events: Array<{ id: number; type: string; created_at: string }>) => ({
+      id: "r-race-sse",
+      ticket_id: ticket.id,
+      status: "waiting_approval",
+      created_at: "2026-12-27T12:00:00Z",
+      updated_at: "2026-12-27T12:00:01Z",
+      events,
+      actions: [
+        {
+          id: "act-race-sse",
+          type: "refund",
+          amount_cents: 9000,
+          status: "awaiting_approval",
+          created_at: "2026-12-27T12:00:00Z",
+          updated_at: "2026-12-27T12:00:01Z",
+        },
+      ],
+      pending_approval: {
+        action_id: "act-race-sse",
+        args_hash: "hash-race-sse",
+        args: { order_id: "ord-race-sse", amount_cents: 9000 },
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/auth/me") {
+        return jsonResponse({ subject: "visitor:1", role: "visitor" });
+      }
+      if (url === "/tickets" && method === "GET") {
+        return jsonResponse([ticket]);
+      }
+      if (url === "/ledger" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/runs/r-race-sse" && method === "GET") {
+        if (phase === "running") {
+          initialRunLoaded = true;
+          return jsonResponse({
+            id: "r-race-sse",
+            ticket_id: ticket.id,
+            status: "running",
+            created_at: "2026-12-27T12:00:00Z",
+            updated_at: "2026-12-27T12:00:00Z",
+            events: [],
+            actions: [],
+            pending_approval: null,
+          });
+        }
+        if (phase === "waiting_pending") {
+          return new Promise<Response>((resolve) => {
+            resolveWaitingRun = resolve;
+          });
+        }
+        return jsonResponse(
+          waitingDetail([{ id: 1, type: "demo.crash_armed", created_at: "2026-12-27T12:00:02Z" }]),
+        );
+      }
+      if (url === "/runs/r-race-sse/payments" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/runs/r-race-sse/crash" && method === "POST") {
+        crashPosts += 1;
+        phase = "armed";
+        return jsonResponse({ run_id: "r-race-sse", status: "waiting_approval", armed: true }, 202);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const inbox = await screen.findByRole("navigation", { name: "Ticket inbox" });
+    await user.click(await within(inbox).findByRole("button", { name: /Noise-Cancelling Headphones/ }));
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    await waitFor(() => expect(initialRunLoaded).toBe(true));
+    const detail = screen.getByRole("region", { name: "Ticket details" });
+    await within(detail).findByText("Running");
+
+    // SSE status flips displayedStatus to waiting_approval before refreshed GET /runs/{id} resolves.
+    phase = "waiting_pending";
+    act(() => {
+      MockEventSource.instances[0]!.emit("status", { status: "waiting_approval" });
+    });
+
+    await waitFor(() => expect(resolveWaitingRun).not.toBeNull());
+    // Must not mount a temporary standalone Arm crash demo button while runDetail is still "running".
+    expect(screen.queryByRole("button", { name: "Arm crash demo" })).not.toBeInTheDocument();
+
+    act(() => {
+      resolveWaitingRun?.(jsonResponse(waitingDetail([])));
+    });
+
+    const approval = await screen.findByRole("region", { name: "Approval needed" });
+    const crashBtn = within(approval).getByRole("button", { name: "Arm crash demo" });
+    await user.click(crashBtn);
+
+    const guide = screen.getByRole("region", { name: "Demo guide" });
+    await waitFor(() => {
+      expect(crashPosts).toBe(1);
+      expect(within(guide).getAllByRole("listitem")[1]).toHaveTextContent("Done");
+    });
+  });
 });
