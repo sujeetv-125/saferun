@@ -285,5 +285,17 @@ async def _bench_gemini_startup(ctx: dict[str, Any]) -> None:
     await startup(ctx)
 
 
-class BenchGeminiWorkerSettings(WorkerSettings):
+class BenchGeminiWorkerSettings:
+    """Copy all production WorkerSettings onto this class dict for arq.worker.get_kwargs().
+
+    arq==0.28.0 reads ``settings_cls.__dict__`` directly rather than inherited attributes,
+    so subclassing ``WorkerSettings`` silently drops every setting not reassigned here.
+    """
+
     on_startup = _bench_gemini_startup
+
+
+for _attr_name, _attr_value in WorkerSettings.__dict__.items():
+    if not _attr_name.startswith("__") and _attr_name != "on_startup":
+        setattr(BenchGeminiWorkerSettings, _attr_name, _attr_value)
+del _attr_name, _attr_value

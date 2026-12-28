@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import pathlib
 import subprocess
@@ -12,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import arq.worker
 import pytest
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
@@ -50,7 +52,9 @@ from benchmarks.crash import (
     summarize_crash_results,
 )
 from benchmarks.gemini_worker import (
+    BenchGeminiWorkerSettings,
     RollingRateLimiter,
+    _bench_gemini_startup,
     _RecordingModelsProxy,
     is_daily_quota_error,
 )
@@ -62,6 +66,7 @@ from saferun.policy import (
     compute_args_hash,
     evaluate_action_policy,
 )
+from saferun.worker import WorkerSettings
 from tests.crash.harness import (
     ALEMBIC_INI,
     ALEMBIC_PAYMENTS_INI,
@@ -1122,3 +1127,30 @@ def test_collect_git_info_ignores_benchmark_results_only(tmp_path: pathlib.Path)
 
     tracked.write_text("x = 2\n", encoding="utf-8")
     assert collect_git_info(repo)["dirty"] is True
+
+
+def test_bench_gemini_worker_settings_includes_all_production_settings() -> None:
+    prod_kwargs = arq.worker.get_kwargs(WorkerSettings)
+    bench_kwargs = arq.worker.get_kwargs(BenchGeminiWorkerSettings)
+
+    assert set(bench_kwargs.keys()) == set(prod_kwargs.keys())
+    assert bench_kwargs["on_startup"] is _bench_gemini_startup
+    assert bench_kwargs["on_startup"] is not prod_kwargs["on_startup"]
+    for key, value in prod_kwargs.items():
+        if key != "on_startup":
+            assert bench_kwargs[key] == value, f"Mismatch for WorkerSettings.{key}"
+
+    async def _build_worker() -> arq.worker.Worker:
+        return arq.worker.create_worker(BenchGeminiWorkerSettings)
+
+    worker = asyncio.run(_build_worker())
+    assert list(worker.functions.keys()) == ["process_run_job"]
+    assert worker.functions["process_run_job"].keep_result_s == 0
+    assert worker.functions["process_run_job"].max_tries == WorkerSettings.max_tries
+    assert worker.max_tries == WorkerSettings.max_tries
+    assert worker.job_timeout_s == WorkerSettings.job_timeout
+    assert worker.health_check_interval == WorkerSettings.health_check_interval
+    assert worker.health_check_key == WorkerSettings.health_check_key
+    assert worker.on_startup is _bench_gemini_startup
+    assert worker.on_shutdown is WorkerSettings.on_shutdown
+    assert worker.redis_settings == WorkerSettings.redis_settings
