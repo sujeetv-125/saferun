@@ -33,7 +33,10 @@ export function TicketInbox({
   onSelectTicket,
 }: TicketInboxProps) {
   return (
-    <nav aria-label="Ticket inbox" className="flex min-h-0 flex-col bg-surface desk:border-r desk:border-border">
+    <nav
+      aria-label="Ticket inbox"
+      className="flex min-h-0 flex-col bg-surface desk:h-full desk:flex-1 desk:overflow-hidden desk:border-r desk:border-border"
+    >
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
         <h2 className="text-sm font-semibold text-ink">
           Tickets{" "}

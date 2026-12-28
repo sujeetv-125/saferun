@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   actionTypeLabel,
   emailTemplateLabel,
@@ -12,6 +13,7 @@ interface ApprovalPanelProps {
   selectedTicket: Ticket | null;
   busy: boolean;
   notice: string | null;
+  crashControl?: ReactNode;
   onDecision: (pending: PendingApproval, decision: "approve" | "reject") => void;
 }
 
@@ -49,6 +51,7 @@ export function ApprovalPanel({
   selectedTicket,
   busy,
   notice,
+  crashControl,
   onDecision,
 }: ApprovalPanelProps) {
   const args = pending.args;
@@ -141,11 +144,13 @@ export function ApprovalPanel({
         <div
           role="status"
           aria-live="polite"
-          className="mt-3 border-l-2 border-l-warn bg-surface px-3 py-2 text-sm text-ink"
+          className="mt-2.5 border-l-2 border-l-warn bg-surface px-3 py-2 text-sm text-ink"
         >
           {notice}
         </div>
       ) : null}
+
+      {crashControl ? <div className="mt-2.5">{crashControl}</div> : null}
 
       <div className="mt-3 flex flex-wrap gap-2.5">
         <button

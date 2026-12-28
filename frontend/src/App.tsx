@@ -636,8 +636,14 @@ export default function App() {
         </div>
       ) : null}
 
-      <main className="flex flex-col desk:grid desk:min-h-0 desk:flex-1 desk:grid-cols-[290px_minmax(0,1fr)_340px]">
-        <div className={hasOpenTicket ? "hidden desk:flex desk:min-h-0 desk:flex-col" : "flex min-h-0 flex-col"}>
+      <main className="flex flex-col desk:grid desk:min-h-0 desk:flex-1 desk:grid-cols-[290px_minmax(0,1fr)_340px] desk:grid-rows-[minmax(0,1fr)] desk:overflow-hidden">
+        <div
+          className={
+            hasOpenTicket
+              ? "hidden desk:flex desk:h-full desk:min-h-0 desk:flex-col desk:overflow-hidden"
+              : "flex min-h-0 flex-col desk:h-full desk:overflow-hidden"
+          }
+        >
           <TicketInbox
             role={session.role}
             tickets={tickets}
@@ -651,7 +657,13 @@ export default function App() {
           />
         </div>
 
-        <div className={hasOpenTicket ? "flex min-h-0 flex-col" : "hidden desk:flex desk:min-h-0 desk:flex-col"}>
+        <div
+          className={
+            hasOpenTicket
+              ? "flex min-h-0 flex-col desk:h-full desk:overflow-hidden"
+              : "hidden desk:flex desk:h-full desk:min-h-0 desk:flex-col desk:overflow-hidden"
+          }
+        >
           <TicketDetailPane
             role={session.role}
             ticket={selectedTicket}
@@ -691,7 +703,7 @@ export default function App() {
           />
         </div>
 
-        <div className="flex min-h-0 flex-col border-t border-border desk:border-t-0">
+        <div className="flex min-h-0 flex-col border-t border-border desk:h-full desk:overflow-hidden desk:border-t-0">
           <PaymentsAndLedgerPane
             selectedRunId={selectedRunId}
             displayedStatus={displayedStatus}

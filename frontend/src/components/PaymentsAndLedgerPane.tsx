@@ -51,7 +51,7 @@ export function PaymentsAndLedgerPane({
   return (
     <aside
       aria-label="Payments and ledger"
-      className="flex min-h-0 flex-col overflow-y-auto bg-canvas"
+      className="flex min-h-0 flex-col overflow-y-auto bg-canvas desk:h-full desk:flex-1"
     >
       <section aria-label="What the payment service recorded" className="border-b border-border bg-surface px-4 py-4">
         <div className="flex items-start justify-between gap-2">
