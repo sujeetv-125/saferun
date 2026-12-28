@@ -402,3 +402,14 @@ Step 10A: Frontend desktop layout fixes and reproducible crash/agent benchmark s
 - Ruff classifies `from alembic import command` as first-party because of the local `alembic/` directory (benign import-sorting quirk).
 - Known limit: a run that always fails (keeps returning to `queued` with `unknown` outcomes) is requeued indefinitely by the reconciler after each `RECONCILE_STALE_SECONDS` window (no dead-letter queue or max-requeue cap yet).
 - In `tests/test_reconciler.py`, `arq.worker.Worker.close()` emits a `DeprecationWarning` calling `self.pool.close(close_connection_pool=True)` on `redis-py` 5.3.1 (4 extra warnings alongside the existing `StarletteDeprecationWarning`).
+
+## Pre-publication audit (2026-12-28)
+- Read-only audit of all 114 tracked files and full Git history (27 commits, 258 unique blobs, `master` / `origin/master`, no tags, no deleted files). `.env` contents were never opened or printed; no code, config, ignore files, `docs/SPEC.md`, or Git history were modified.
+- **Blockers**: none found. No real credentials, private keys, password hashes, or unredacted connection strings; no `.env`, keys, DB dumps, logs, editor/agent folders, build outputs, `node_modules`, or `.venv` tracked now or in history; no files or historical blobs over 1 MB (largest is ~182 KB).
+- **Synthetic data & copy**: customer/fixture emails use RFC 2606 domains (`example.com`, `example.org`) only; no phone numbers, home directory paths, hostnames, or cloud account IDs found; no `TODO`/`FIXME`/`HACK` comments, private notes, `exactly-once` claims, or false deployment claims (`docs/SPEC.md` states at-least-once execution with idempotency keys).
+- **Follow-ups to review before making public** (none fixed here):
+  - Commit metadata across all 27 commits exposes a personal author email address (decide whether to keep or rewrite history and switch future commits to a noreply address).
+  - Minor metadata/notes in `docs/PROGRESS.md` (an unrelated local container name, a GitHub Actions run URL, and project-specific Gemini free-tier quota figures) and OS/kernel version string in tracked `benchmarks/results/crash_300_20261228T095412Z_90433f8.{json,md}`.
+  - `.gitignore` and `.dockerignore` gaps (including `**/.env` / `**/.env.*` for nested dirs in `.dockerignore`, editor/agent folders, logs, keys, DB dumps, OS files, coverage artifacts, and local/partial `benchmarks/results/` files).
+  - Minor `.github/workflows/ci.yml` hardening (`persist-credentials: false`, job `timeout-minutes`, `concurrency`, digest/version pinning for service images); no `pull_request_target`, no `${{ secrets.* }}`, `permissions: contents: read`, and all actions are SHA-pinned.
+- **Not checked**: `.env` contents, remote GitHub settings/secrets/logs/PRs/issues/visibility, runtime container/volume contents, built Docker image layers, and untracked local files outside the working tree.
