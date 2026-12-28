@@ -29,7 +29,7 @@ export function AuthScreen({
         <h1 className="text-xl font-semibold tracking-tight text-ink">SafeRun</h1>
         <p className="mt-2 text-sm text-ink-muted">
           SafeRun is a support console where an AI agent handles refund, replacement, and email
-          requests with a separate payment service. Every action is saved first, large refunds
+          requests with a separate mock payment service. Every action is saved first, large refunds
           pause for human approval, and duplicate charges are prevented even if a worker crashes.
         </p>
 

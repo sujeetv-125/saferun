@@ -62,10 +62,11 @@ export function PaymentsAndLedgerPane({
             <button
               type="button"
               onClick={() => onRefreshPayments(selectedRunId)}
+              disabled={paymentsState.kind === "loading"}
               aria-label="Refresh payments"
-              className="shrink-0 rounded border border-border-strong bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-muted"
+              className="shrink-0 rounded border border-border-strong bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Refresh
+              {paymentsState.kind === "loading" ? "Refreshing…" : "Refresh"}
             </button>
           ) : null}
         </div>
@@ -176,7 +177,7 @@ export function PaymentsAndLedgerPane({
             Loading ledger…
           </p>
         ) : ledger.length === 0 ? (
-          <p className="mt-3 text-sm text-ink-muted">No ledger actions yet.</p>
+          <p className="mt-3 text-sm text-ink-muted">No actions recorded in the ledger yet.</p>
         ) : (
           <div className="mt-3 space-y-3">
             <table className="w-full text-left text-sm">

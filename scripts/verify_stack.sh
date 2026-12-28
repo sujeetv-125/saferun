@@ -195,4 +195,4 @@ if [[ "$failures" -ne 0 ]]; then
   exit 1
 fi
 
-echo "All Step 1-4B verification checks passed."
+echo "All stack verification checks passed."

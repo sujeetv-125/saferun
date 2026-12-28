@@ -96,7 +96,7 @@ export function TicketInbox({
           <p className="px-4 py-6 text-sm text-ink-muted">
             {role === "visitor"
               ? "No demo tickets yet. Choose a scenario above to create one."
-              : "No tickets found."}
+              : "No tickets yet. Run the seed script to load sample tickets."}
           </p>
         ) : (
           <ul className="divide-y divide-border">

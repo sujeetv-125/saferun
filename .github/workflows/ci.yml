@@ -151,7 +151,7 @@ jobs:
           EOF
 
       - name: Verify Compose stack
-        run: bash scripts/verify_step1.sh
+        run: bash scripts/verify_stack.sh
 
       - name: Show Compose logs on failure
         if: failure()

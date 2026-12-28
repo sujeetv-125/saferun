@@ -51,7 +51,7 @@ export function ActivityTimeline({
           aria-live="polite"
           className="border-l-4 border-l-err bg-err-soft px-3.5 py-2.5 text-sm text-err"
         >
-          <span className="font-semibold">Crash fired — Recovering: </span>
+          <span className="font-semibold">Crash fired — recovering: </span>
           the worker exited before saving the refund result. Recovering safely with the saved
           idempotency key…
         </div>
