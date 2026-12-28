@@ -9,12 +9,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import sys
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -260,17 +261,253 @@ def default_timer_settings() -> dict[str, float]:
     }
 
 
+def normalize_timers(timers: Mapping[str, float]) -> dict[str, float]:
+    """Return timers with string keys in sorted order and float values."""
+    normalized: dict[str, float] = {}
+    for key in sorted(timers):
+        value = timers[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"timer {key!r} must be numeric, got {value!r}")
+        normalized[str(key)] = float(value)
+    return normalized
+
+
+def schedule_sha256(schedule: Sequence[ScheduledRun]) -> str:
+    """Return SHA-256 of the canonical crash schedule (excluding timestamps/paths)."""
+    canonical = json.dumps(
+        [
+            {
+                "index": item.index,
+                "scenario": item.scenario,
+                "crash_point": item.crash_point,
+            }
+            for item in schedule
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def build_settings(
-    total_runs: int, targets: ValidatedTargets, timers: dict[str, float]
+    total_runs: int, targets: ValidatedTargets, timers: Mapping[str, float]
 ) -> dict[str, Any]:
+    schedule = build_crash_schedule(total_runs)
     return {
         "schedule_version": SCHEDULE_VERSION,
         "total_runs": total_runs,
         "scenarios": list(SCENARIOS),
         "crash_points": list(ALL_CRASH_POINTS),
-        "timers": timers,
+        "scenario_amounts_cents": {
+            "approved_refund": APPROVED_REFUND_AMOUNT_CENTS,
+            "auto_refund": AUTO_REFUND_AMOUNT_CENTS,
+            "replacement_price": REPLACEMENT_PRICE_CENTS,
+        },
+        "schedule_sha256": schedule_sha256(schedule),
+        "timers": normalize_timers(timers),
         "targets": targets.redacted_summary(),
     }
+
+
+def _normalized_resume_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize settings values so JSON int/float or key ordering cannot break matching."""
+    normalized = dict(settings)
+    timers = normalized.get("timers")
+    if isinstance(timers, Mapping):
+        try:
+            normalized["timers"] = normalize_timers(timers)
+        except ValueError:
+            pass
+    targets = normalized.get("targets")
+    if isinstance(targets, Mapping):
+        normalized["targets"] = {str(k): str(v) for k, v in sorted(targets.items())}
+    amounts = normalized.get("scenario_amounts_cents")
+    if isinstance(amounts, Mapping):
+        normalized["scenario_amounts_cents"] = {str(k): v for k, v in sorted(amounts.items())}
+    return normalized
+
+
+def _validate_saved_results(
+    saved: Mapping[str, Any],
+    *,
+    path: pathlib.Path,
+    total_runs: int,
+    schedule: Sequence[ScheduledRun] | None,
+) -> set[int]:
+    """Validate saved result records and return their unique schedule indices."""
+    results = saved.get("results")
+    if not isinstance(results, list):
+        raise ResumeMismatchError(f"Saved benchmark file {path} is missing a results list")
+    seen: set[int] = set()
+    for pos, record in enumerate(results):
+        if not isinstance(record, Mapping):
+            raise ResumeMismatchError(
+                f"Saved benchmark file {path} has non-object result at position {pos}"
+            )
+        raw_index = record.get("index")
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            raise ResumeMismatchError(
+                f"Saved benchmark file {path} has invalid result index {raw_index!r} "
+                f"at position {pos}"
+            )
+        if raw_index < 0 or raw_index >= total_runs:
+            raise ResumeMismatchError(
+                f"Saved benchmark file {path} has out-of-range index {raw_index} "
+                f"for total_runs={total_runs}"
+            )
+        if raw_index in seen:
+            raise ResumeMismatchError(
+                f"Saved benchmark file {path} has duplicate result for index {raw_index}"
+            )
+        if schedule is not None:
+            expected = schedule[raw_index]
+            if (
+                record.get("scenario") != expected.scenario
+                or record.get("crash_point") != expected.crash_point
+            ):
+                raise ResumeMismatchError(
+                    f"Saved benchmark file {path} index {raw_index} has "
+                    f"({record.get('scenario')!r}, {record.get('crash_point')!r}), "
+                    f"expected ({expected.scenario!r}, {expected.crash_point!r})"
+                )
+        seen.add(raw_index)
+    return seen
+
+
+def _load_crash_payload(path: pathlib.Path) -> dict[str, Any]:
+    try:
+        saved = load_json_file(path)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise ResumeMismatchError(f"Cannot read benchmark file {path}: {exc}") from exc
+    if saved.get("kind") != "crash_benchmark":
+        raise ResumeMismatchError(
+            f"Cannot resume {path}: expected kind 'crash_benchmark', got {saved.get('kind')!r}"
+        )
+    return saved
+
+
+def _extract_saved_total_runs(saved: Mapping[str, Any], path: pathlib.Path) -> int:
+    saved_settings = saved.get("settings")
+    if not isinstance(saved_settings, Mapping):
+        raise ResumeMismatchError(f"Saved benchmark file {path} is missing settings metadata")
+    raw_total = saved_settings.get("total_runs")
+    if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total <= 0:
+        raise ResumeMismatchError(
+            f"Saved benchmark file {path} has invalid settings.total_runs={raw_total!r}"
+        )
+    return raw_total
+
+
+def _validate_crash_resume(
+    saved: Mapping[str, Any],
+    *,
+    path: pathlib.Path,
+    expected_runs: int,
+    current_git: Mapping[str, Any],
+    current_settings: Mapping[str, Any],
+    schedule: Sequence[ScheduledRun],
+) -> set[int]:
+    saved_runs = _extract_saved_total_runs(saved, path)
+    if saved_runs != expected_runs:
+        raise ResumeMismatchError(
+            f"Cannot resume {path}: saved total_runs {saved_runs} != requested runs {expected_runs}"
+        )
+    normalized_saved = dict(saved)
+    saved_settings = saved.get("settings")
+    if isinstance(saved_settings, Mapping):
+        normalized_saved["settings"] = _normalized_resume_settings(saved_settings)
+    validate_resume_metadata(
+        normalized_saved,
+        current_git=current_git,
+        current_settings=_normalized_resume_settings(current_settings),
+    )
+    return _validate_saved_results(saved, path=path, total_runs=expected_runs, schedule=schedule)
+
+
+def _discover_existing_crash_run(
+    output_dir: pathlib.Path,
+    *,
+    expected_runs: int,
+    current_git: Mapping[str, Any],
+    current_settings: Mapping[str, Any],
+    schedule: Sequence[ScheduledRun],
+) -> tuple[pathlib.Path, dict[str, Any], set[int], bool] | None:
+    """Inspect existing crash_benchmark files in output_dir for auto-resume or mismatch."""
+    if not output_dir.exists():
+        return None
+    matching_partial: list[tuple[pathlib.Path, dict[str, Any], set[int]]] = []
+    matching_complete: list[tuple[pathlib.Path, dict[str, Any], set[int]]] = []
+    mismatched_partial: list[str] = []
+
+    for candidate in sorted(output_dir.glob("crash_*.json")):
+        try:
+            saved = load_json_file(candidate)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise ResumeMismatchError(
+                f"Cannot inspect existing benchmark file {candidate}: {exc}"
+            ) from exc
+        if saved.get("kind") == "crash_self_test":
+            continue
+        if saved.get("kind") != "crash_benchmark":
+            raise ResumeMismatchError(
+                f"Unexpected benchmark file {candidate}: kind={saved.get('kind')!r}"
+            )
+        saved_runs = _extract_saved_total_runs(saved, candidate)
+        saved_indices = _validate_saved_results(
+            saved, path=candidate, total_runs=saved_runs, schedule=None
+        )
+        is_complete = saved_indices == set(range(saved_runs))
+
+        try:
+            done_indices = _validate_crash_resume(
+                saved,
+                path=candidate,
+                expected_runs=expected_runs,
+                current_git=current_git,
+                current_settings=current_settings,
+                schedule=schedule,
+            )
+        except ResumeMismatchError as exc:
+            if not is_complete:
+                mismatched_partial.append(
+                    f"{candidate} ({len(saved_indices)}/{saved_runs} runs): {exc}"
+                )
+            continue
+
+        if is_complete:
+            matching_complete.append((candidate, saved, done_indices))
+        else:
+            matching_partial.append((candidate, saved, done_indices))
+
+    if mismatched_partial:
+        raise ResumeMismatchError(
+            "Existing partial crash benchmark results do not match the requested commit, "
+            "total runs, or settings; refusing to start over or mix records:\n  - "
+            + "\n  - ".join(mismatched_partial)
+        )
+    if matching_partial and matching_complete:
+        paths = [str(p) for p, _, _ in (*matching_partial, *matching_complete)]
+        raise ResumeMismatchError(
+            f"Found both partial and complete matching crash benchmark files: {', '.join(paths)}"
+        )
+    if len(matching_partial) > 1:
+        paths = [str(p) for p, _, _ in matching_partial]
+        raise ResumeMismatchError(
+            "Found multiple matching partial crash benchmark files; pass --resume <path> "
+            f"or remove extras: {', '.join(paths)}"
+        )
+    if len(matching_complete) > 1:
+        paths = [str(p) for p, _, _ in matching_complete]
+        raise ResumeMismatchError(
+            f"Found multiple matching complete crash benchmark files: {', '.join(paths)}"
+        )
+    if matching_partial:
+        path, payload, done_indices = matching_partial[0]
+        return path, payload, done_indices, False
+    if matching_complete:
+        path, payload, done_indices = matching_complete[0]
+        return path, payload, done_indices, True
+    return None
 
 
 def _snapshot_actions(app_engine: Engine, run_id: uuid.UUID) -> list[ActionSnapshot]:
@@ -1103,6 +1340,7 @@ def render_crash_markdown(payload: dict[str, Any]) -> str:
 def _persist_crash_report(
     json_path: pathlib.Path, md_path: pathlib.Path, payload: dict[str, Any]
 ) -> None:
+    payload["results"] = sorted(payload["results"], key=lambda r: int(r["index"]))
     payload["summary"] = summarize_crash_results(payload["results"])
     payload["updated_at"] = utc_now_iso()
     write_json_atomic(json_path, payload)
@@ -1251,43 +1489,91 @@ def run_benchmark(
     machine = collect_machine_info()
 
     if resume_path is not None:
-        saved = load_json_file(resume_path)
-        saved_runs = int(saved["settings"]["total_runs"])
+        saved = _load_crash_payload(resume_path)
+        saved_runs = _extract_saved_total_runs(saved, resume_path)
         if total_runs is None:
             effective_runs = saved_runs
         elif total_runs != saved_runs:
             raise ResumeMismatchError(
-                f"Cannot resume: --runs {total_runs} != saved total_runs {saved_runs}"
+                f"Cannot resume {resume_path}: --runs {total_runs} != saved total_runs {saved_runs}"
             )
         else:
             effective_runs = total_runs
         current_settings = build_settings(effective_runs, targets, timers)
-        validate_resume_metadata(saved, current_git=git, current_settings=current_settings)
+        schedule = build_crash_schedule(effective_runs)
+        done_indices = _validate_crash_resume(
+            saved,
+            path=resume_path,
+            expected_runs=effective_runs,
+            current_git=git,
+            current_settings=current_settings,
+            schedule=schedule,
+        )
         payload = saved
         json_path = resume_path
         md_path = resume_path.with_suffix(".md")
+        is_complete = done_indices == set(range(effective_runs))
     else:
         if total_runs is None or total_runs <= 0:
             raise ValueError("--runs must be a positive integer")
         effective_runs = total_runs
         current_settings = build_settings(effective_runs, targets, timers)
-        stamp = utc_stamp()
-        short_sha = git["commit"][:7] if git["commit"] != "unknown" else "unknown"
-        json_path = output_dir / f"crash_{effective_runs}_{stamp}_{short_sha}.json"
-        md_path = json_path.with_suffix(".md")
-        payload = {
-            "kind": "crash_benchmark",
-            "date": utc_now_iso(),
-            "updated_at": utc_now_iso(),
-            "git": git,
-            "machine": machine,
-            "settings": current_settings,
-            "impossible_combinations": impossible_combinations(),
-            "results": [],
-        }
+        schedule = build_crash_schedule(effective_runs)
+        existing = _discover_existing_crash_run(
+            output_dir,
+            expected_runs=effective_runs,
+            current_git=git,
+            current_settings=current_settings,
+            schedule=schedule,
+        )
+        if existing is not None:
+            json_path, payload, done_indices, is_complete = existing
+            md_path = json_path.with_suffix(".md")
+        else:
+            stamp = utc_stamp()
+            short_sha = git["commit"][:7] if git["commit"] != "unknown" else "unknown"
+            json_path = output_dir / f"crash_{effective_runs}_{stamp}_{short_sha}.json"
+            md_path = json_path.with_suffix(".md")
+            payload = {
+                "kind": "crash_benchmark",
+                "date": utc_now_iso(),
+                "updated_at": utc_now_iso(),
+                "git": git,
+                "machine": machine,
+                "settings": current_settings,
+                "impossible_combinations": impossible_combinations(),
+                "results": [],
+            }
+            done_indices = set()
+            is_complete = False
 
-    schedule = build_crash_schedule(effective_runs)
-    done_indices = {int(r["index"]) for r in payload["results"]}
+    if is_complete:
+        summary = summarize_crash_results(payload["results"])
+        print(
+            f"Benchmark already complete: {effective_runs}/{effective_runs} runs recorded "
+            f"in {json_path} and {md_path}. Executing no new runs.",
+            flush=True,
+        )
+        print(
+            f"Crash benchmark summary: runs={summary['runs']}, "
+            f"crashes_confirmed={summary['crashes_confirmed']}, "
+            f"passed={summary['passed']}, failed={summary['failed']}, "
+            f"duplicates={summary['duplicates']}, missing={summary['missing_actions']}, "
+            f"wrong_args={summary['wrong_args']}, stuck={summary['stuck_runs']}, "
+            f"recovery_p50={summary['recovery_time_s']['p50']}s, "
+            f"p95={summary['recovery_time_s']['p95']}s, "
+            f"max={summary['recovery_time_s']['max']}s",
+            flush=True,
+        )
+        return 0 if summary["failed"] == 0 else 1
+
+    if done_indices:
+        next_item = next(item for item in schedule if item.index not in done_indices)
+        print(
+            f"Resuming: {len(done_indices)}/{effective_runs} runs already recorded; "
+            f"continuing at [{next_item.index + 1}/{effective_runs}].",
+            flush=True,
+        )
 
     ensure_and_reset_db(make_url(targets.app_db_url), APP_TEST_DB_NAME, ALEMBIC_INI)
     ensure_and_reset_db(
@@ -1303,7 +1589,8 @@ def run_benchmark(
                 if item.index in done_indices:
                     print(
                         f"[{item.index + 1}/{effective_runs}] skip (already done): "
-                        f"{item.scenario} @ {item.crash_point}"
+                        f"{item.scenario} @ {item.crash_point}",
+                        flush=True,
                     )
                     continue
                 record = _execute_single_crash_run(
@@ -1327,6 +1614,21 @@ def run_benchmark(
                     + (f" — {record['error']}" if record["error"] else ""),
                     flush=True,
                 )
+    except KeyboardInterrupt:
+        if payload["results"]:
+            print(
+                f"\nInterrupted: {len(payload['results'])}/{effective_runs} runs saved to "
+                f"{json_path} and {md_path}. Rerun the same command to resume.",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                "\nInterrupted before any run completed; no result file was written.",
+                file=sys.stderr,
+                flush=True,
+            )
+        raise
     finally:
         truncate_app_tables(app_engine)
         truncate_payments_tables(payments_engine)
@@ -1383,6 +1685,8 @@ def main(argv: list[str] | None = None) -> int:
     except (TargetGuardError, ResumeMismatchError, ValueError) as exc:
         print(f"ERROR: {sanitize_text(str(exc))}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

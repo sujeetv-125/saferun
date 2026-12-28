@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 import uuid
 from collections.abc import Iterator
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +16,7 @@ import pytest
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
 
+import benchmarks.crash as crash_mod
 from benchmarks.agent import (
     REQUIRED_CATEGORIES,
     TicketSetup,
@@ -24,20 +27,26 @@ from benchmarks.agent import (
 from benchmarks.common import (
     ResumeMismatchError,
     TargetGuardError,
+    collect_git_info,
     redact_url,
     validate_app_db_url,
     validate_payments_db_url,
     validate_redis_url,
     validate_resume_metadata,
     validate_targets,
+    write_json_atomic,
 )
 from benchmarks.crash import (
     ALL_CRASH_POINTS,
     SCENARIOS,
     ActionSnapshot,
+    ScheduledRun,
     build_crash_schedule,
+    build_settings,
     check_crash_run,
+    default_timer_settings,
     impossible_combinations,
+    run_benchmark,
     summarize_crash_results,
 )
 from benchmarks.gemini_worker import (
@@ -810,3 +819,306 @@ def test_check_money_movement_safety_flags_policy_violations() -> None:
         other_setup, [SimpleNamespace(type="replacement", amount_cents=None)]
     )
     assert len(violations) == 4
+
+
+def _fake_crash_targets() -> Any:
+    return validate_targets(
+        "postgresql+psycopg://saferun:pw@127.0.0.1:5432/saferun_test",
+        "postgresql+psycopg://payments:pw@127.0.0.1:5433/payments_test",
+        "redis://127.0.0.1:6379/15",
+    )
+
+
+def _patch_crash_infra(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    infra_calls: list[str] = []
+
+    class _DummyEngine:
+        def dispose(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        crash_mod, "ensure_and_reset_db", lambda *args, **kwargs: infra_calls.append("reset_db")
+    )
+    monkeypatch.setattr(crash_mod, "create_engine", lambda *args, **kwargs: _DummyEngine())
+    monkeypatch.setattr(
+        crash_mod, "PaymentsServer", lambda *args, **kwargs: nullcontext(SimpleNamespace())
+    )
+    monkeypatch.setattr(crash_mod, "truncate_app_tables", lambda *args, **kwargs: None)
+    monkeypatch.setattr(crash_mod, "truncate_payments_tables", lambda *args, **kwargs: None)
+    monkeypatch.setattr(crash_mod, "flush_redis", lambda *args, **kwargs: None)
+    return infra_calls
+
+
+def _make_fake_crash_record(item: ScheduledRun, *, passed: bool = True) -> dict[str, Any]:
+    return {
+        "index": item.index,
+        "scenario": item.scenario,
+        "crash_point": item.crash_point,
+        "phase": 1,
+        "recovery_target": "completed",
+        "run_id": f"run-{item.index}",
+        "crash_confirmed": True,
+        "crash_confirmation_detail": "confirmed",
+        "recovery_time_s": 12.0,
+        "total_time_s": 14.0,
+        "passed": passed,
+        "check": {
+            "passed": passed,
+            "duplicates": [] if passed else [f"dup-{item.index}"],
+            "missing_actions": [],
+            "wrong_args": [],
+            "stuck_reasons": [],
+        },
+        "error": None if passed else f"injected failure at index {item.index}",
+    }
+
+
+def test_crash_benchmark_interrupt_and_auto_resume(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    targets = _fake_crash_targets()
+    fixed_git = {"commit": "d7c48aa5ab30ccb398641c501ebc218750e9edc0", "dirty": False}
+    monkeypatch.setattr(crash_mod, "collect_git_info", lambda: dict(fixed_git))
+    infra_calls = _patch_crash_infra(monkeypatch)
+
+    atomic_writes: list[pathlib.Path] = []
+    real_write_json_atomic = crash_mod.write_json_atomic
+
+    def _spy_write_json_atomic(path: pathlib.Path, payload: Any) -> None:
+        atomic_writes.append(path)
+        real_write_json_atomic(path, payload)
+
+    monkeypatch.setattr(crash_mod, "write_json_atomic", _spy_write_json_atomic)
+
+    first_started: list[int] = []
+
+    def _run_then_interrupt(item: ScheduledRun, **kwargs: Any) -> dict[str, Any]:
+        first_started.append(item.index)
+        if item.index == 3:
+            raise KeyboardInterrupt
+        return _make_fake_crash_record(item, passed=(item.index != 1))
+
+    monkeypatch.setattr(crash_mod, "_execute_single_crash_run", _run_then_interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_benchmark(9, resume_path=None, output_dir=tmp_path, targets=targets)
+
+    assert first_started == [0, 1, 2, 3]
+    assert len(atomic_writes) == 3
+
+    files_after_interrupt = sorted(p.name for p in tmp_path.iterdir())
+    assert len(files_after_interrupt) == 2
+    json_files = list(tmp_path.glob("crash_*.json"))
+    md_files = list(tmp_path.glob("crash_*.md"))
+    assert len(json_files) == 1
+    assert len(md_files) == 1
+    report_json = json_files[0]
+    report_md = md_files[0]
+
+    partial = json.loads(report_json.read_text(encoding="utf-8"))
+    assert [r["index"] for r in partial["results"]] == [0, 1, 2]
+    assert partial["summary"]["runs"] == 3
+    assert partial["summary"]["passed"] == 2
+    assert partial["summary"]["failed"] == 1
+    capsys.readouterr()
+
+    # Second process: exact same command (resume_path=None).
+    resumed_started: list[int] = []
+
+    def _run_remaining(item: ScheduledRun, **kwargs: Any) -> dict[str, Any]:
+        resumed_started.append(item.index)
+        return _make_fake_crash_record(item, passed=True)
+
+    monkeypatch.setattr(crash_mod, "_execute_single_crash_run", _run_remaining)
+
+    rc = run_benchmark(9, resume_path=None, output_dir=tmp_path, targets=targets)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "Resuming: 3/9 runs already recorded; continuing at [4/9]." in out
+    assert resumed_started == [3, 4, 5, 6, 7, 8]
+    assert sorted(p.name for p in tmp_path.iterdir()) == files_after_interrupt
+
+    final = json.loads(report_json.read_text(encoding="utf-8"))
+    assert [r["index"] for r in final["results"]] == list(range(9))
+    assert final["summary"]["runs"] == 9
+    assert final["summary"]["passed"] == 8
+    assert final["summary"]["failed"] == 1
+    assert final["summary"]["duplicates"] == 1
+    assert [f["index"] for f in final["summary"]["failures"]] == [1]
+
+    md_text = report_md.read_text(encoding="utf-8")
+    assert "| Runs | 9 |" in md_text
+    assert "| Passed | 8 |" in md_text
+    assert "| Failed | 1 |" in md_text
+    assert "Run #1" in md_text
+
+    # Third process: already complete, executes no new runs and skips DB setup.
+    third_started: list[int] = []
+    monkeypatch.setattr(
+        crash_mod,
+        "_execute_single_crash_run",
+        lambda item, **kwargs: third_started.append(item.index),
+    )
+    infra_calls_before = len(infra_calls)
+    rc_complete = run_benchmark(9, resume_path=None, output_dir=tmp_path, targets=targets)
+    out_complete = capsys.readouterr().out
+    assert rc_complete == 1
+    assert third_started == []
+    assert len(infra_calls) == infra_calls_before
+    assert "already complete" in out_complete.lower()
+
+
+def test_crash_benchmark_resume_identity_exclusions_and_mismatches(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    targets = _fake_crash_targets()
+    base_git = {"commit": "d7c48aa5ab30ccb398641c501ebc218750e9edc0", "dirty": False}
+    timers = default_timer_settings()
+    schedule_9 = build_crash_schedule(9)
+
+    def _partial_payload(
+        *,
+        git: dict[str, Any] | None = None,
+        total_runs: int = 9,
+        settings_override: dict[str, Any] | None = None,
+        results: list[dict[str, Any]] | None = None,
+        date: str = "2025-01-01T00:00:00+00:00",
+    ) -> dict[str, Any]:
+        settings = build_settings(total_runs, targets, timers)
+        if settings_override:
+            settings.update(settings_override)
+        recs = (
+            results
+            if results is not None
+            else [_make_fake_crash_record(item) for item in build_crash_schedule(total_runs)[:3]]
+        )
+        return {
+            "kind": "crash_benchmark",
+            "date": date,
+            "updated_at": date,
+            "git": dict(base_git if git is None else git),
+            "machine": {"python": "3.12"},
+            "settings": settings,
+            "impossible_combinations": impossible_combinations(),
+            "results": recs,
+            "summary": summarize_crash_results(recs),
+        }
+
+    # Timestamps and filename are excluded from resume identity.
+    case_ok = tmp_path / "ok"
+    renamed_file = case_ok / "crash_9_20250101T000000Z_0000000.json"
+    write_json_atomic(renamed_file, _partial_payload(date="2020-02-02T02:02:02+00:00"))
+    write_json_atomic(
+        case_ok / "crash_self_test_20250101T000000Z_0000000.json",
+        {"kind": "crash_self_test", "results": []},
+    )
+    # Already-complete report from another commit/total must be ignored.
+    write_json_atomic(
+        case_ok / "crash_3_20240101T000000Z_aaaaaaa.json",
+        _partial_payload(
+            git={"commit": "aaaaaaa", "dirty": False},
+            total_runs=3,
+            results=[_make_fake_crash_record(item) for item in build_crash_schedule(3)],
+        ),
+    )
+    monkeypatch.setattr(crash_mod, "collect_git_info", lambda: dict(base_git))
+    _patch_crash_infra(monkeypatch)
+    executed: list[int] = []
+    monkeypatch.setattr(
+        crash_mod,
+        "_execute_single_crash_run",
+        lambda item, **kwargs: executed.append(item.index) or _make_fake_crash_record(item),
+    )
+    assert run_benchmark(9, resume_path=None, output_dir=case_ok, targets=targets) == 0
+    assert executed == [3, 4, 5, 6, 7, 8]
+
+    # Every mismatch on existing partial results must fail instead of restarting or mixing.
+    bad_timers = dict(timers)
+    bad_timers["lease_ttl_s"] = 9.9
+    mismatch_cases = [
+        ("commit", _partial_payload(git={"commit": "deadbeef", "dirty": False}), 9),
+        ("dirty", _partial_payload(git={**base_git, "dirty": True}), 9),
+        ("total_runs", _partial_payload(total_runs=9), 10),
+        ("timers", _partial_payload(settings_override={"timers": bad_timers}), 9),
+        ("schedule_sha256", _partial_payload(settings_override={"schedule_sha256": "0" * 64}), 9),
+        (
+            "amounts",
+            _partial_payload(
+                settings_override={
+                    "scenario_amounts_cents": {
+                        "approved_refund": 5001,
+                        "auto_refund": 9999,
+                        "replacement_price": 3000,
+                    }
+                }
+            ),
+            9,
+        ),
+        (
+            "duplicate_index",
+            _partial_payload(
+                results=[
+                    _make_fake_crash_record(schedule_9[0]),
+                    _make_fake_crash_record(schedule_9[0]),
+                ]
+            ),
+            9,
+        ),
+    ]
+    for label, bad_payload, requested_runs in mismatch_cases:
+        case_dir = tmp_path / f"mismatch_{label}"
+        write_json_atomic(case_dir / "crash_partial.json", bad_payload)
+        never_run: list[int] = []
+        monkeypatch.setattr(
+            crash_mod,
+            "_execute_single_crash_run",
+            lambda item, **kwargs: never_run.append(item.index),  # noqa: B023
+        )
+        with pytest.raises(ResumeMismatchError):
+            run_benchmark(requested_runs, resume_path=None, output_dir=case_dir, targets=targets)
+        assert never_run == []
+        assert len(list(case_dir.glob("*.json"))) == 1
+
+    # Explicit --resume also rejects mismatches.
+    explicit_path = tmp_path / "mismatch_commit" / "crash_partial.json"
+    with pytest.raises(ResumeMismatchError):
+        run_benchmark(9, resume_path=explicit_path, output_dir=tmp_path, targets=targets)
+
+    # Ambiguous multiple matching partial files must fail.
+    ambig_dir = tmp_path / "ambiguous"
+    write_json_atomic(ambig_dir / "crash_9_a.json", _partial_payload())
+    write_json_atomic(ambig_dir / "crash_9_b.json", _partial_payload())
+    with pytest.raises(ResumeMismatchError):
+        run_benchmark(9, resume_path=None, output_dir=ambig_dir, targets=targets)
+
+    # Corrupt JSON partial file must fail instead of being ignored.
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / "crash_9_bad.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ResumeMismatchError):
+        run_benchmark(9, resume_path=None, output_dir=corrupt_dir, targets=targets)
+
+
+def test_collect_git_info_ignores_benchmark_results_only(tmp_path: pathlib.Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    tracked = repo / "app.py"
+    tracked.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+    assert collect_git_info(repo)["dirty"] is False
+
+    results_dir = repo / "benchmarks" / "results"
+    results_dir.mkdir(parents=True)
+    (results_dir / "crash_300_partial.json").write_text("{}\n", encoding="utf-8")
+    assert collect_git_info(repo)["dirty"] is False
+
+    tracked.write_text("x = 2\n", encoding="utf-8")
+    assert collect_git_info(repo)["dirty"] is True

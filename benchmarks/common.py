@@ -188,7 +188,11 @@ def resolve_and_validate_targets() -> ValidatedTargets:
 
 
 def collect_git_info(repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
-    """Return current git commit SHA and whether the working tree is dirty."""
+    """Return current git commit SHA and whether the working tree is dirty.
+
+    Files under ``benchmarks/results/`` are excluded so writing incremental
+    benchmark reports does not flip a clean checkout to dirty before resume.
+    """
     try:
         commit = subprocess.check_output(
             ["git", "rev-parse", "HEAD"],
@@ -197,7 +201,14 @@ def collect_git_info(repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
             stderr=subprocess.DEVNULL,
         ).strip()
         status = subprocess.check_output(
-            ["git", "status", "--porcelain"],
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--",
+                ".",
+                ":(exclude)benchmarks/results",
+            ],
             cwd=str(repo_root),
             text=True,
             stderr=subprocess.DEVNULL,
