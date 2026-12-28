@@ -203,7 +203,14 @@ npm --prefix frontend test
 npm --prefix frontend run build
 ```
 
-Final counts will be updated after the Part C verification run.
+Verified on commit `4ff43b8` from a fresh local clone in `/tmp` with a new `.env` and separate Compose project name (`saferun-fresh-test`):
+
+- `uv run ruff check .`: passed
+- `uv run ruff format --check .`: `71 files already formatted`
+- `uv run pytest -v`: `474 passed, 5 warnings in 536.83s (0:08:56)` (the 5 warnings come from `arq/worker.py:877` calling deprecated `close()` on `redis-py`)
+- `npm --prefix frontend ci`: `0 vulnerabilities`
+- `npm --prefix frontend run typecheck`, `lint`, `build`: passed (`249ms`)
+- `npm --prefix frontend test`: `24 passed` across `3` test files
 
 ## Known limits
 
